@@ -1551,7 +1551,9 @@ def _unpack_camera(bs: BitStream, is_new: bool) -> None:
     if bs.read_flag():            # flag A (0x44e8ef): SET -> end
         return
     if bs.read_flag():            # flag B (0x44e932)
-        bs.read_bytes(5 * 4)      # 5 x read(4) transform (0x44e953..0x44e9ab)
+        # 5 x read(4) transform (0x44e953..0x44e9ab): position x,y,z then the rotation pair
+        telemetry.emit_point3f("position", bs.read_bytes(12))
+        bs.read_bytes(8)
 
 
 def _unpack_item(bs: BitStream, is_new: bool) -> None:
@@ -2013,7 +2015,9 @@ def _read_packet_data_camera(bs: BitStream) -> None:
       if mode == 4:     readCompressedPoint (0x421a70 @0x44e7cf).
     (Everything from 0x44e7d6 is object-field copies -- no further reads.)"""
     _read_packet_data_shapebase(bs)   # 0x47e210 (8 bytes)
-    _read_point3f(bs)                 # Point3F (0x421240)
+    # Point3F (0x421240) = the camera's world position. Recorded so a client whose control object is its
+    # (dropped) camera has the point-compression reference the server packs every compressed pose against.
+    telemetry.emit_point3f("position", _read_point3f(bs))
     bs.read_bytes(4)                  # (0x44e6bb)
     bs.read_bytes(4)                  # (0x44e6cd)
     mode = bs.read_int(3)             # (0x44e6f5)
