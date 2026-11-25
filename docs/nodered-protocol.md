@@ -276,6 +276,12 @@ One JSON object per line (terminator omitted for readability):
 (The `players` / `object_list` / `object` array element shapes are owned by the
 game client's object tracking; the fields shown are illustrative.)
 
+## Timestamps and backfill
+
+Every outbound message also has `time` (unix seconds when it happened), `boot` (id of this bot
+process) and `seq` (message counter). Event pushes missed while the client was disconnected are
+replayed when it comes back, marked `"backfilled": true`: the TCP bridge replays every kept event after the last one it delivered, each time it reconnects. See [backfill.md](backfill.md).
+
 ## Logging
 
 Connection state and traffic are logged via the logger `aotbot.nodered`:

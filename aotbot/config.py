@@ -19,6 +19,7 @@ try:
 except ImportError:  # pragma: no cover - dependency is declared, but be friendly.
     load_dotenv = None  # type: ignore[assignment]
 
+from .backlog import DEFAULT_BACKFILL_ACTIONS
 from .masterserver import DEFAULT_MASTER_URL
 
 
@@ -152,6 +153,17 @@ class Config:
     aot_rain_datablock: int = 287
     aot_snow_datablock: int = 288
     aot_meteor_datablock: int = 376
+    # Backfill (docs/backfill.md): keep recent event pushes and replay what a reconnecting
+    # WebSocket / Node-RED client missed. Limits bound the memory it uses.
+    aot_backfill: bool = True
+    aot_backfill_actions: str = ",".join(DEFAULT_BACKFILL_ACTIONS)
+    aot_backfill_max_messages: int = 20000
+    aot_backfill_max_age: float = 86400.0
+    # WebSocket keepalive / resume: how long a new client may take to send its resume request,
+    # and the ping interval / silence after which a client is dropped as dead.
+    websocket_resume_wait: float = 10.0
+    websocket_ping_interval: float = 15.0
+    websocket_ping_timeout: float = 45.0
 
     @classmethod
     def load(
@@ -239,6 +251,18 @@ class Config:
                 return int(str(raw).strip())
             except ValueError:
                 raise ConfigError(f"{var} must be an integer, got {raw!r}")
+        def _float_env(var: str, default: float) -> float:
+            raw = env.get(var, "")
+            if raw is None or str(raw).strip() == "":
+                return default
+            return _to_float(str(raw), var=var)
+        backfill = _str2bool(env.get("AOT_BACKFILL", "true"), var="AOT_BACKFILL")
+        backfill_actions = str(env.get("AOT_BACKFILL_ACTIONS", "") or "").strip() or ",".join(DEFAULT_BACKFILL_ACTIONS)
+        backfill_max_messages = _int_env("AOT_BACKFILL_MAX_MESSAGES", 20000)
+        backfill_max_age = _float_env("AOT_BACKFILL_MAX_AGE", 86400.0)
+        ws_resume_wait = _float_env("WEBSOCKET_RESUME_WAIT", 10.0)
+        ws_ping_interval = _float_env("WEBSOCKET_PING_INTERVAL", 15.0)
+        ws_ping_timeout = _float_env("WEBSOCKET_PING_TIMEOUT", 45.0)
         rain_db = _int_env("AOT_RAIN_DATABLOCK", 287)
         snow_db = _int_env("AOT_SNOW_DATABLOCK", 288)
         meteor_db = _int_env("AOT_METEOR_DATABLOCK", 376)
@@ -297,6 +321,13 @@ class Config:
             aot_rain_datablock=rain_db,
             aot_snow_datablock=snow_db,
             aot_meteor_datablock=meteor_db,
+            aot_backfill=backfill,
+            aot_backfill_actions=backfill_actions,
+            aot_backfill_max_messages=backfill_max_messages,
+            aot_backfill_max_age=backfill_max_age,
+            websocket_resume_wait=ws_resume_wait,
+            websocket_ping_interval=ws_ping_interval,
+            websocket_ping_timeout=ws_ping_timeout,
         )
         cfg._validate()
 

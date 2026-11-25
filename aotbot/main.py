@@ -80,12 +80,24 @@ def _has_credentials(config: Config) -> bool:
 
 
 async def _main(config: Config, interactive: bool = False) -> None:
+    from .backlog import Backlog
     from .client import AotClient
     from .nodered import NodeRedBridge
     from .websocket import WebSocketServer
 
     client = AotClient(config)
     loop = asyncio.get_running_loop()
+
+    # Every outbound message gets time/boot/seq; event pushes are kept for backfill
+    # (docs/backfill.md). Replies to requests are stamped but not kept.
+    backlog = Backlog(
+        enabled=config.aot_backfill,
+        actions=config.aot_backfill_actions.split(","),
+        max_messages=config.aot_backfill_max_messages,
+        max_age=config.aot_backfill_max_age,
+    )
+    log.info("backfill %s (boot %s, keeps up to %d messages / %.0f s)",
+             "on" if backlog.enabled else "off", backlog.boot, backlog.max_messages, backlog.max_age)
 
     # ---- transports: either, both, or neither --------------------------- #
     # The bot can bridge to Node-RED (TCP client) and/or host a WebSocket
@@ -96,11 +108,27 @@ async def _main(config: Config, interactive: bool = False) -> None:
     # Outbound sinks: async callables taking the JSON object to deliver.
     sinks: list[Callable[[dict], Awaitable]] = []
 
+    # The TCP bridge has no resume request: it replays everything kept after the last message it
+    # delivered, each time it (re)connects.
+    bridge_last: dict = {"boot": None, "seq": None}
+
+    async def bridge_send(obj: dict) -> bool:
+        ok = await bridge.send(json.dumps(obj))
+        if ok and isinstance(obj.get("seq"), int) and not obj.get("action") == "backfill_gap":
+            bridge_last["boot"], bridge_last["seq"] = obj.get("boot"), obj["seq"]
+        return ok
+
     if config.nodered_enabled:
         bridge = NodeRedBridge(config.nodered_host, config.nodered_port)
-        sinks.append(lambda obj: bridge.send(json.dumps(obj)))
+        sinks.append(bridge_send)
     if config.websocket_enabled:
-        server = WebSocketServer(config.websocket_host, config.websocket_port)
+        server = WebSocketServer(
+            config.websocket_host, config.websocket_port,
+            backlog=backlog if backlog.enabled else None,
+            resume_wait=config.websocket_resume_wait,
+            ping_interval=config.websocket_ping_interval,
+            ping_timeout=config.websocket_ping_timeout,
+        )
         sinks.append(lambda obj: server.send(obj))
 
     if not sinks:
@@ -115,9 +143,40 @@ async def _main(config: Config, interactive: bool = False) -> None:
     # jettisonStringify of a JettisonObject). Each enabled transport receives
     # the identical object (Node-RED gets it JSON-encoded; WebSocket clients get
     # the same object framed). See docs/nodered-protocol.md & websocket-protocol.md.
-    def forward(obj: dict) -> None:
-        for sink in sinks:
-            asyncio.ensure_future(sink(obj))
+    # One queue, one sender task: messages reach every transport in the order they happened.
+    outq: asyncio.Queue = asyncio.Queue()
+
+    def forward(obj: dict, push: bool = True) -> None:
+        """Send to every transport. push=False for replies to a request (never backfilled)."""
+        try:
+            backlog.stamp(obj, push=push)
+        except Exception:   # never lose the message over its stamp
+            log.exception("stamping an outbound message failed")
+        outq.put_nowait(("msg", obj))
+
+    async def sender() -> None:
+        while True:
+            kind, obj = await outq.get()
+            try:
+                if kind == "bridge_replay":
+                    if bridge is not None and backlog.enabled:
+                        replay = backlog.since(bridge_last["boot"], bridge_last["seq"])
+                        if replay:
+                            log.info("backfilling %d message(s) to Node-RED (TCP)", len(replay))
+                        for m in replay:
+                            if not await bridge_send(m):
+                                break
+                    continue
+                for sink in sinks:
+                    try:
+                        await sink(obj)
+                    except Exception:
+                        log.exception("outbound send failed")
+            except Exception:
+                log.exception("outbound sender error")
+
+    if bridge is not None:
+        bridge.on_connect = lambda: outq.put_nowait(("bridge_replay", None))
 
     def on_chat(scope: str, name: str, message: str, raw: str) -> None:
         # Mirror TrackPlayerMessage(): action=player_message, isLocal, name, message.
@@ -249,13 +308,13 @@ async def _main(config: Config, interactive: bool = False) -> None:
         forward({
             "action": "object_list",
             "objects": client.list_objects(include_removed=include_removed),
-        })
+        }, push=False)
 
     def act_players() -> None:
         # -> {"action":"players","players":[...]} -- the online roster, each
         # joined to its matched Player ghost (object_id/position/full object,
         # joined_at as a unix timestamp).
-        forward({"action": "players", "players": client.get_players()})
+        forward({"action": "players", "players": client.get_players()}, push=False)
 
     def act_connection() -> None:
         # -> {"action":"connection_state","state":...,"logged_in":...} -- the
@@ -265,20 +324,20 @@ async def _main(config: Config, interactive: bool = False) -> None:
             "action": "connection_state",
             "state": status["state"],
             "logged_in": status["logged_in"],
-        })
+        }, push=False)
 
     def act_sync_clock() -> None:
         # -> {"action":"sync_clock","uptime_seconds":...,"received_at":...} -- the
         # last server clock sync (nulls if none received yet). Same shape as the
         # pushed event.
-        forward({"action": "sync_clock", **client.sync_clock_status()})
+        forward({"action": "sync_clock", **client.sync_clock_status()}, push=False)
 
     def act_control_object() -> None:
         # -> {"action":"control_object","ghost_id":...,"class_name":...,
         #     "object":{...}|null} -- what the server has us controlling
         # (Camera = whole-world scope, Player = local bubble). Same shape as
         # the pushed control_object event.
-        forward({"action": "control_object", **client.get_control_object()})
+        forward({"action": "control_object", **client.get_control_object()}, push=False)
 
     def act_get_object(ghost_id) -> None:
         # -> {"action":"object","object":{...}|null}
@@ -288,7 +347,7 @@ async def _main(config: Config, interactive: bool = False) -> None:
                 obj = client.get_object(int(ghost_id))
             except (ValueError, TypeError):
                 obj = None
-        forward({"action": "object", "object": obj})
+        forward({"action": "object", "object": obj}, push=False)
 
     async def act_disconnect() -> None:
         await client.disconnect("bridge requested")
@@ -351,6 +410,7 @@ async def _main(config: Config, interactive: bool = False) -> None:
         except (NotImplementedError, ValueError):
             pass
 
+    sender_task = asyncio.create_task(sender(), name="outbound-sender")
     if bridge is not None:
         await bridge.start()
     if server is not None:
@@ -439,7 +499,13 @@ async def _main(config: Config, interactive: bool = False) -> None:
             repl_task.cancel()
         client.flush_world_events()   # close any open storm / shower while the bridges still run
         await client.disconnect("aotbot shutting down")
-        await asyncio.sleep(0.2)      # let the flushed events go out
+        # let the flushed events go out (bounded: a dead link must not hold up shutdown)
+        for _ in range(20):
+            if outq.empty():
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(0.1)
+        sender_task.cancel()
         await stop_transports()
 
 

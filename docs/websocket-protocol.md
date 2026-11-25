@@ -302,6 +302,14 @@ normalized fraction):
 lifted to the top level of each `players` roster entry (null when the player's
 ghost is not currently scoped). Requires `AOT_TRACK_OBJECTS`.
 
+## Timestamps and backfill
+
+Every outbound message also has `time` (unix seconds when it happened), `boot` (id of this bot
+process) and `seq` (message counter). Event pushes missed while the client was disconnected are
+replayed when it comes back, marked `"backfilled": true`: a WebSocket client asks for them with
+`{"action": "resume", "boot": ..., "seq": ...}` (the last message it got) right after connecting.
+The server pings every client and drops one that stays silent. See [backfill.md](backfill.md).
+
 ## Logging
 
 Connection state and traffic are logged via the logger `aotbot.websocket`:

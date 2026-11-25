@@ -76,6 +76,9 @@ Loaded from environment variables, seeded from `.env` (shell env wins over
 | `AOT_WORLD_EVENTS`   | no       | `true`      | Push `weather` / `meteor_shower` events (needs `AOT_TRACK_OBJECTS`); see docs/world-events.md |
 | `AOT_METEOR_DETAIL`  | no       | `false`     | Add per-meteor / per-Autunite lists to each `meteor_shower` end event |
 | `AOT_RAIN_DATABLOCK` / `AOT_SNOW_DATABLOCK` / `AOT_METEOR_DATABLOCK` | no | `287` / `288` / `376` | Official datablock ids of rain, snow and the meteor projectile (change only if the server renumbers them) |
+| `AOT_BACKFILL`       | no       | `true`      | Keep recent events and replay them to a client that reconnects (docs/backfill.md) |
+| `AOT_BACKFILL_ACTIONS` / `AOT_BACKFILL_MAX_MESSAGES` / `AOT_BACKFILL_MAX_AGE` | no | event pushes / `20000` / `86400` | Which actions are kept, and how many / how old at most |
+| `WEBSOCKET_RESUME_WAIT` / `WEBSOCKET_PING_INTERVAL` / `WEBSOCKET_PING_TIMEOUT` | no | `10` / `15` / `45` | Seconds a new client may take to send `resume`; ping interval; silence before a client is dropped |
 | `NODERED_HOST`       | no       | _(unset)_   | Node-RED TCP bridge host (both host+port required to enable) |
 | `NODERED_PORT`       | no       | _(unset)_   | Node-RED TCP bridge port (both host+port required to enable) |
 | `WEBSOCKET_PORT`     | no       | _(unset)_   | Host a WebSocket server on this port (unset → not started)  |

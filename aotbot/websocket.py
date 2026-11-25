@@ -39,6 +39,17 @@ bridge emits (``player_message``, ``server_message``, ``player_joined``,
 ``player_dropped``, ``zone_change``, ``login_result``, ``connection_state``,
 ``players``, ``object_list``, ``object``); they are produced by
 ``aotbot/main.py``. See ``docs/websocket-protocol.md``.
+
+Backfill (resume)
+-----------------
+With a :class:`aotbot.backlog.Backlog` attached, a client that connects is held for up to
+``resume_wait`` seconds: messages for it are queued until it sends
+``{"action": "resume", "boot": ..., "seq": ...}`` (the last message it got), then it first gets
+every kept event it missed (marked ``"backfilled": true``) and then the queued ones, in order. A
+client that never sends ``resume`` just gets the queued messages after ``resume_wait``. The server
+pings every client every ``ping_interval`` seconds and drops one that has sent nothing (not even a
+pong) for ``ping_timeout`` seconds, or whose send buffer does not drain within ``send_timeout``, so a
+dead connection is noticed and the client's reconnect can backfill. See docs/backfill.md.
 """
 
 from __future__ import annotations
@@ -48,7 +59,8 @@ import base64
 import hashlib
 import json
 import logging
-from typing import Awaitable, Callable, Optional, Union
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 
 logger = logging.getLogger("aotbot.websocket")
 
@@ -92,6 +104,22 @@ def encode_text_frame(text: str) -> bytes:
     return encode_frame(_OP_TEXT, text.encode("utf-8"))
 
 
+class _Client:
+    """One connected client: its writer and backfill / keepalive state."""
+
+    __slots__ = ("writer", "peer", "ready", "pending", "last_rx", "first_live_seq", "ready_task", "ping_task")
+
+    def __init__(self, writer: asyncio.StreamWriter, peer: Any, ready: bool) -> None:
+        self.writer = writer
+        self.peer = peer
+        self.ready = ready                       # False while waiting for its resume request
+        self.pending: List[Dict[str, Any]] = []  # messages queued while not ready
+        self.last_rx = time.monotonic()          # last time anything arrived from it
+        self.first_live_seq: Optional[int] = None
+        self.ready_task: Optional[asyncio.Task] = None
+        self.ping_task: Optional[asyncio.Task] = None
+
+
 class WebSocketServer:
     """Asyncio WebSocket server bridging connected clients to the bot.
 
@@ -116,9 +144,19 @@ class WebSocketServer:
         *,
         on_connect: Optional[Callable[[], Union[None, Awaitable[None]]]] = None,
         on_disconnect: Optional[Callable[[], Union[None, Awaitable[None]]]] = None,
+        backlog: Any = None,
+        resume_wait: float = 10.0,
+        ping_interval: float = 15.0,
+        ping_timeout: float = 45.0,
+        send_timeout: float = 20.0,
     ) -> None:
         self.host = host
         self.port = port
+        self.backlog = backlog            # aotbot.backlog.Backlog or None (no backfill)
+        self.resume_wait = resume_wait
+        self.ping_interval = ping_interval
+        self.ping_timeout = ping_timeout
+        self.send_timeout = send_timeout
 
         # Caller-supplied hooks.
         # on_message is invoked for EVERY inbound JSON object, before dispatch.
@@ -130,7 +168,7 @@ class WebSocketServer:
         self._default_handler: Optional[PayloadHandler] = None
 
         self._server: Optional[asyncio.AbstractServer] = None
-        self._clients: set[asyncio.StreamWriter] = set()
+        self._clients: Dict[asyncio.StreamWriter, _Client] = {}
         self._running = False
 
     # -- handler registration ------------------------------------------------
@@ -169,7 +207,10 @@ class WebSocketServer:
     async def stop(self) -> None:
         """Stop the server and disconnect all clients."""
         self._running = False
-        for writer in list(self._clients):
+        for writer, c in list(self._clients.items()):
+            for t in (c.ready_task, c.ping_task):
+                if t is not None:
+                    t.cancel()
             try:
                 writer.close()
             except (ConnectionError, OSError):
@@ -189,26 +230,108 @@ class WebSocketServer:
     async def send(self, obj: dict) -> int:
         """Broadcast a JSON object to every connected client.
 
-        Returns the number of clients it was delivered to. A no-op returning 0
-        when no clients are connected (mirroring the Node-RED bridge's
-        send-while-disconnected behavior).
+        Returns the number of clients it was delivered (or queued) to. A no-op returning 0 when
+        no clients are connected; with a backlog attached the event is still kept for backfill.
+        Clients still waiting for their resume request get it queued instead.
         """
         if not self._clients:
-            logger.debug("send() with no clients connected; dropping: %r", obj)
+            logger.debug("send() with no clients connected: %r", obj)
             return 0
         data = json.dumps(obj)
-        frame = encode_text_frame(data)
         sent = 0
-        for writer in list(self._clients):
-            try:
-                writer.write(frame)
-                await writer.drain()
+        for c in list(self._clients.values()):
+            if not c.ready:
+                c.pending.append(obj)
                 sent += 1
-            except (ConnectionError, OSError) as exc:
-                logger.warning("send to client failed: %s", exc)
-                self._clients.discard(writer)
+                continue
+            if c.first_live_seq is None and isinstance(obj.get("seq"), int):
+                c.first_live_seq = obj["seq"]
+            if await self._write(c, data):
+                sent += 1
         logger.debug("SENDING -> %s (%d client(s))", data, sent)
         return sent
+
+    async def _write(self, c: _Client, data: str) -> bool:
+        """Send one text frame to one client; drop the client if it fails or stalls."""
+        try:
+            c.writer.write(encode_text_frame(data))
+            await asyncio.wait_for(c.writer.drain(), self.send_timeout)
+            return True
+        except asyncio.TimeoutError:
+            logger.warning("WebSocket client %s stopped reading; dropping it", c.peer)
+        except (ConnectionError, OSError) as exc:
+            logger.warning("send to client %s failed: %s", c.peer, exc)
+        self._drop(c)
+        return False
+
+    def _drop(self, c: _Client) -> None:
+        self._clients.pop(c.writer, None)
+        try:
+            c.writer.transport.abort()   # unblock its read loop at once (a dead peer never answers)
+        except Exception:
+            pass
+
+    async def _make_ready(self, c: _Client, replay: List[Dict[str, Any]]) -> None:
+        """Send a client its replay (missed events), then what was queued for it, then go live."""
+        if c.ready_task is not None and c.ready_task is not asyncio.current_task():
+            c.ready_task.cancel()
+        c.ready_task = None
+        c.ready = False                  # (a late resume) queue live messages again until done
+        pending, c.pending = c.pending, []
+        queued = {m.get("seq") for m in pending}
+        if c.first_live_seq is not None:
+            # a late resume: only what it can't have had live
+            replay = [m for m in replay if not isinstance(m.get("seq"), int) or m["seq"] < c.first_live_seq]
+        out = [m for m in replay if m.get("seq") not in queued] + pending
+        if replay:
+            logger.info("backfilling %d message(s) to %s", len(replay), c.peer)
+        # Stays "not ready" until all of it is written, so anything sent meanwhile queues behind it.
+        c.pending = out + c.pending
+        while c.pending and c.writer in self._clients:
+            m = c.pending.pop(0)
+            if not m.get("backfilled") and c.first_live_seq is None and isinstance(m.get("seq"), int):
+                c.first_live_seq = m["seq"]
+            if not await self._write(c, json.dumps(m)):
+                return
+        c.ready = True
+
+    async def _resume_timeout(self, c: _Client) -> None:
+        try:
+            await asyncio.sleep(self.resume_wait)
+        except asyncio.CancelledError:
+            return
+        if not c.ready and c.writer in self._clients:
+            logger.info("client %s sent no resume request; sending live messages only", c.peer)
+            await self._make_ready(c, [])
+
+    async def _handle_resume(self, c: _Client, obj: dict) -> None:
+        if self.backlog is None:
+            return
+        seq = obj.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int):
+            try:
+                seq = int(seq) if seq is not None else None
+            except (TypeError, ValueError):
+                seq = None
+        boot = obj.get("boot")
+        replay = self.backlog.since(str(boot) if boot is not None else None, seq)
+        logger.info("client %s resumes after %s/%s: %d to replay", c.peer, boot, seq, len(replay))
+        await self._make_ready(c, replay)
+
+    async def _ping_loop(self, c: _Client) -> None:
+        try:
+            while c.writer in self._clients:
+                await asyncio.sleep(self.ping_interval)
+                if c.writer not in self._clients:
+                    return
+                if time.monotonic() - c.last_rx > self.ping_timeout:
+                    logger.warning("WebSocket client %s silent for %.0fs; dropping it", c.peer,
+                                   time.monotonic() - c.last_rx)
+                    self._drop(c)
+                    return
+                await self._send_control(c.writer, _OP_PING, b"aotbot")
+        except asyncio.CancelledError:
+            return
 
     # -- internals -----------------------------------------------------------
 
@@ -229,10 +352,16 @@ class WebSocketServer:
                 pass
             return
 
-        self._clients.add(writer)
+        backfill = self.backlog is not None and getattr(self.backlog, "enabled", False)
+        c = _Client(writer, peer, ready=not backfill)
+        self._clients[writer] = c
         logger.info(
             "WebSocket client connected: %s (%d total)", peer, len(self._clients)
         )
+        if backfill:
+            c.ready_task = asyncio.create_task(self._resume_timeout(c), name="ws-resume-wait")
+        if self.ping_interval and self.ping_interval > 0:
+            c.ping_task = asyncio.create_task(self._ping_loop(c), name="ws-ping")
         await self._fire(self.on_connect)
         try:
             await self._read_loop(reader, writer)
@@ -241,7 +370,10 @@ class WebSocketServer:
         except Exception as exc:  # defensive: never let one client kill others
             logger.warning("WebSocket client error (%s): %s", peer, exc)
         finally:
-            self._clients.discard(writer)
+            self._clients.pop(writer, None)
+            for t in (c.ready_task, c.ping_task):
+                if t is not None and t is not asyncio.current_task():
+                    t.cancel()
             try:
                 writer.close()
             except (ConnectionError, OSError):
@@ -304,10 +436,13 @@ class WebSocketServer:
         """Read frames, reassemble messages, and dispatch text payloads."""
         parts: list[bytes] = []
         message_is_text = False
+        c = self._clients.get(writer)
         while self._running:
             frame = await self._read_frame(reader)
             if frame is None:
                 break  # EOF / oversized frame -> close connection
+            if c is not None:
+                c.last_rx = time.monotonic()
             opcode, payload, fin = frame
 
             if opcode == _OP_CLOSE:
@@ -333,7 +468,7 @@ class WebSocketServer:
                 full = b"".join(parts)
                 parts = []
                 if message_is_text:
-                    await self._handle_message(full)
+                    await self._handle_message(full, c)
                 # Binary messages are not part of the protocol; silently ignore.
 
     async def _read_frame(
@@ -374,7 +509,7 @@ class WebSocketServer:
         except (ConnectionError, OSError):
             pass
 
-    async def _handle_message(self, data: bytes) -> None:
+    async def _handle_message(self, data: bytes, client: Optional[_Client] = None) -> None:
         """Parse one complete text message as JSON and dispatch by ``action``."""
         text = data.decode("utf-8", errors="replace")
         logger.debug("RECEIVED <- %s", text)
@@ -394,6 +529,10 @@ class WebSocketServer:
         action = obj.get("action")
         if not isinstance(action, str):
             logger.warning("message missing string 'action' field: %r", obj)
+            return
+        if action.lower() == "resume" and client is not None:
+            # transport-level: replay what this client missed (see "Backfill" above)
+            await self._handle_resume(client, obj)
             return
 
         handler = self._handlers.get(action.lower(), self._default_handler)
