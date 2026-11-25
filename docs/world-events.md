@@ -52,20 +52,21 @@ The `end` event always carries a compact summary:
 | `started`, `ended`, `duration` | first / last meteor (unix seconds), seconds between them |
 | `meteors`, `meteors_per_second` | meteors seen, and their rate |
 | `impacts` | meteors whose explosion was seen |
-| `autunite`, `autunite_percent` | Autunite items that appeared during the shower, and per 100 meteors |
-| `autunite_at_impact` | of those, how many lie within 1 m of a meteor impact (i.e. certainly from a meteor) |
+| `autunite`, `autunite_percent` | Autunite that came from the meteors, and per 100 meteors. Only an Autunite lying within 1 m of a meteor's impact point counts (each impact can account for one); ores are told apart by name only, since every ore shares one item datablock |
+| `autunite_elsewhere` | Autunite that appeared during the shower but not on any impact site (for example dropped by a player): reported, never counted |
 | `spawn_area` | `{"x": [min, max], "y": [min, max], "z": [min, max], "meteors": n}`: where the meteors were created (each one worked back from its position, velocity and age) |
 | `velocity`, `speed` | mean velocity vector and mean speed (m/s) |
 | `joined_mid_shower` | the shower was already falling when the bot (re)connected |
 | `interrupted` | the connection dropped during the shower (the counts are then incomplete) |
 
 With `AOT_METEOR_DETAIL=true` it also has `detail`: `meteors` (each meteor's `time`, `spawn`,
-`velocity`, `impact`) and `autunite` (each Autunite's `time`, `position`, `at_impact`), about 1000
+`velocity`, `impact`) and `autunite` (every Autunite seen during the shower: `time`, `position`,
+`at_impact`), about 1000
 entries per shower.
 
 ```json
 {"action": "meteor_shower", "event": "end", "started": 1795556100.0, "ended": 1795556141.0,
- "duration": 41.0, "meteors": 1024, "impacts": 1024, "autunite": 72, "autunite_at_impact": 72,
+ "duration": 41.0, "meteors": 1024, "impacts": 1024, "autunite": 72, "autunite_elsewhere": 0,
  "autunite_percent": 7.03, "meteors_per_second": 24.98,
  "spawn_area": {"x": [200.21, 399.33], "y": [100.38, 299.12], "z": [349.98, 350.02], "meteors": 1024},
  "velocity": [10.0, 10.0, -101.31], "speed": 101.8, "joined_mid_shower": false, "interrupted": false,

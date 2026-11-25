@@ -53,8 +53,8 @@ def test_shower_replay_counts_and_summary():
     end = ends[0]
     assert end["meteors"] == 1024
     assert end["impacts"] == 1024
-    assert end["autunite"] == 72
-    assert end["autunite_at_impact"] == 72
+    assert end["autunite"] == 72              # every one on an impact site
+    assert end["autunite_elsewhere"] == 0
     assert end["autunite_percent"] == pytest.approx(7.03, abs=0.01)
     assert 39 <= end["duration"] <= 43                       # ~41 s
     assert 23 <= end["meteors_per_second"] <= 27             # ~25/s
@@ -304,3 +304,49 @@ def test_observer_errors_never_escape():
     # garbage fields must not raise into the decode path
     we.on_ghost("update", 7, "Projectile", {"datablock_id": METEOR, "velocity": "bad"}, True)
     we.on_ghost("update", 8, "Precipitation", {"num_drops": None}, True)
+
+
+def meteor_with_impact(we, gid, impact):
+    meteor(we, gid)
+    we.on_ghost("update", gid, "Projectile", {"explosion_position": impact}, False)
+
+
+def autunite(we, gid, pos, name="Autunite"):
+    we.on_ghost("update", gid, "Item", {"name": name, "position": pos, "datablock_id": 141}, True)
+
+
+def test_only_autunite_on_an_impact_site_counts():
+    we, clock, out = make(detail=True)
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    meteor_with_impact(we, 10, (300.0, 200.0, 213.2))
+    autunite(we, 50, (300.004, 200.003, 213.2))          # the meteor's Autunite
+    autunite(we, 51, (276.5, 182.3, 213.2))              # a player drops some in town meanwhile
+    autunite(we, 52, (300.0, 200.0, 213.2), name="Corprolite")   # another ore on the same spot
+    meteor_with_impact(we, 11, (250.0, 150.0, 214.0))
+    settle(we, clock, 25)
+    end = out[-1]
+    assert end["autunite"] == 1 and end["autunite_elsewhere"] == 1
+    assert [a["at_impact"] for a in end["detail"]["autunite"]] == [True, False]
+
+
+def test_autunite_seen_just_before_its_impact_still_counts():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    meteor(we, 10)
+    autunite(we, 50, (300.0, 200.0, 213.2))              # item first ...
+    we.on_ghost("update", 10, "Projectile", {"explosion_position": (300.01, 199.99, 213.2)}, False)   # ... then the impact
+    settle(we, clock, 25)
+    assert out[-1]["autunite"] == 1 and out[-1]["autunite_elsewhere"] == 0
+
+
+def test_one_impact_matches_one_autunite():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    meteor_with_impact(we, 10, (300.0, 200.0, 213.2))
+    autunite(we, 50, (300.0, 200.0, 213.2))
+    autunite(we, 51, (300.1, 200.1, 213.2))              # dropped right on the same spot
+    settle(we, clock, 25)
+    assert out[-1]["autunite"] == 1 and out[-1]["autunite_elsewhere"] == 1

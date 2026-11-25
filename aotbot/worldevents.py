@@ -59,8 +59,11 @@ class _Shower:
     joined_mid_shower: bool = False
     meteors: int = 0
     last_meteor: float = 0.0
-    autunite: int = 0
-    autunite_at_impact: int = 0
+    autunite: int = 0                 # Autunite lying on a meteor impact site (the only ones counted)
+    # Autunite seen during the shower but (not yet) on any impact site: [position, time, detail index].
+    # Matched when a later impact lands under it; whatever is left at the end was not from a meteor
+    # (e.g. a player dropping some) and is reported as autunite_elsewhere, never counted.
+    autunite_pending: List[List[Any]] = field(default_factory=list)
     impacts: int = 0
     # spawn-point summary (back-projected to where each meteor was created)
     spawn_min: Optional[List[float]] = None
@@ -69,7 +72,8 @@ class _Shower:
     vel_sum: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     speed_sum: float = 0.0
     vel_count: int = 0
-    impact_points: List[Vec] = field(default_factory=list)
+    # each impact: [position, used]; one meteor leaves at most one Autunite, so an impact matches once
+    impact_points: List[List[Any]] = field(default_factory=list)
     # detail lists (only kept with detail=True)
     detail_meteors: List[Dict[str, Any]] = field(default_factory=list)
     detail_autunite: List[Dict[str, Any]] = field(default_factory=list)
@@ -282,21 +286,42 @@ class WorldEvents:
         ex = f.get("explosion_position")
         if ex is not None:
             sh.impacts += 1
-            sh.impact_points.append(tuple(ex))
+            impact = [tuple(ex), False]
+            sh.impact_points.append(impact)
             if self.detail and idx < len(sh.detail_meteors) and sh.detail_meteors[idx]["impact"] is None:
                 sh.detail_meteors[idx]["impact"] = _r(ex)
+            # an Autunite that showed up just before its impact was reported
+            for item in sh.autunite_pending:
+                if math.dist(item[0], impact[0]) <= self.impact_radius:
+                    sh.autunite_pending.remove(item)
+                    self._count_autunite(sh, impact, item[2])
+                    break
 
     def _on_item(self, f: Dict[str, Any]) -> None:
+        """An Autunite counts only if it lies on a meteor's impact site (within impact_radius of an
+        explosion point not already claimed): ores are told apart by name only (every ore shares one
+        ItemData datablock), and a player could drop Autunite during a shower."""
         sh = self.shower
         if sh is None or f.get("name") != self.autunite_name:
             return
         pos = f.get("position")
-        at_impact = pos is not None and any(math.dist(pos, p) <= self.impact_radius for p in sh.impact_points)
-        sh.autunite += 1
-        if at_impact:
-            sh.autunite_at_impact += 1
+        if pos is None:
+            return
+        di = None
         if self.detail:
-            sh.detail_autunite.append({"time": round(self.clock(), 3), "position": _r(pos), "at_impact": at_impact})
+            sh.detail_autunite.append({"time": round(self.clock(), 3), "position": _r(pos), "at_impact": False})
+            di = len(sh.detail_autunite) - 1
+        for impact in sh.impact_points:
+            if not impact[1] and math.dist(pos, impact[0]) <= self.impact_radius:
+                self._count_autunite(sh, impact, di)
+                return
+        sh.autunite_pending.append([tuple(pos), self.clock(), di])
+
+    def _count_autunite(self, sh: _Shower, impact: List[Any], detail_index: Optional[int]) -> None:
+        impact[1] = True
+        sh.autunite += 1
+        if detail_index is not None and detail_index < len(sh.detail_autunite):
+            sh.detail_autunite[detail_index]["at_impact"] = True
 
     def _on_remove(self, gid: int) -> None:
         if gid in self._precip:
@@ -319,7 +344,7 @@ class WorldEvents:
             "action": "meteor_shower", "event": "end",
             "started": sh.started, "ended": ended, "duration": round(duration, 3),
             "meteors": sh.meteors, "impacts": sh.impacts,
-            "autunite": sh.autunite, "autunite_at_impact": sh.autunite_at_impact,
+            "autunite": sh.autunite, "autunite_elsewhere": len(sh.autunite_pending),
             "autunite_percent": round(100.0 * sh.autunite / sh.meteors, 2) if sh.meteors else None,
             "meteors_per_second": round(sh.meteors / duration, 2) if duration > 0 else None,
             "spawn_area": None if sh.spawn_min is None else {
