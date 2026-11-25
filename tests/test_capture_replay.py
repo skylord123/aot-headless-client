@@ -53,8 +53,10 @@ def _read_header(bs: BitStream):
     return seq, ptype
 
 
+@pytest.mark.parametrize("track_objects", [False, True])
 @pytest.mark.parametrize("capture", CLEAN_CAPTURES)
-def test_capture_replays_bit_exact(capture):
+def test_capture_replays_bit_exact(capture, track_objects):
+    # tracking ON is how the deployed DiscordBot runs (it also feeds the world-events tracker)
     path = os.path.join(CAPTURE_DIR, capture)
     if not os.path.exists(path):
         pytest.skip(f"{capture} not present")
@@ -62,7 +64,13 @@ def test_capture_replays_bit_exact(capture):
     em = EventManager()
     em.set_default_handler(lambda v, a, e: None)
     em.request_send = lambda: None
-    ph = GameConnectionPhases(em, skip_lighting=True, track_objects=False)
+    ph = GameConnectionPhases(em, skip_lighting=True, track_objects=track_objects)
+    if track_objects:
+        from aotbot.worldevents import WorldEvents
+        we = WorldEvents(lambda obj: None)
+        we.on_connected()
+        ph.on_ghost_commit = we.on_ghost
+        em.on_ghost_commit = we.on_ghost
 
     bad = []
     n = 0

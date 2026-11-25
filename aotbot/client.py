@@ -38,6 +38,7 @@ from .netconn import ConnState, NetConnection
 from .phases import GameConnectionPhases, AlignmentError
 from .playerlist import PlayerListRegistry, match_player_objects
 from .transport import UdpTransport
+from .worldevents import WorldEvents
 
 logger = logging.getLogger("aotbot.client")
 
@@ -206,6 +207,17 @@ class AotClient:
         # even across reconnects; it's refreshed on every connect.
         self._last_sync_clock: Optional[dict] = None
 
+        # World events (weather / meteor showers; docs/world-events.md). Persistent across reconnects
+        # so a storm that is still running after a drop continues instead of being split in two.
+        #   on_world_event(event: dict)   -- a ready-to-send {"action": "weather"|"meteor_shower", ...}
+        self.on_world_event: Optional[Callable[[dict], None]] = None
+        self.world_events: Optional[WorldEvents] = None
+        if config.aot_track_objects and config.aot_world_events:
+            self.world_events = WorldEvents(
+                lambda obj: self._emit(self.on_world_event, obj),
+                detail=config.aot_meteor_detail,
+            )
+
         # --- Per-connection protocol stack (rebuilt on each reconnect) ---- #
         self._build_protocol_stack()
 
@@ -272,6 +284,11 @@ class AotClient:
         self.events.request_send = self._request_send
         # Control-object change hook (get_control_object + auto camera drop).
         self.phases.on_control_object = self._on_control_object
+        # World events observe every committed ghost change (normal + GhostAlways paths).
+        if self.world_events is not None:
+            self.phases.on_ghost_commit = self.world_events.on_ghost
+            self.events.on_ghost_commit = self.world_events.on_ghost
+            self.world_events.on_connected()
 
         # Register the chat/server/login clientCmd handlers.
         self._register_event_handlers()
@@ -282,6 +299,11 @@ class AotClient:
         # clientCmdLoginSuccess (valid) or clientCmdWarningBox (bad creds /
         # missing character) once the full mission load completes.
         self.phases.on_phase2_acked = self._on_phase2_acked
+
+    def tick_world_events(self) -> None:
+        """Let the world-events tracker close storms / showers that have gone quiet (call ~1/s)."""
+        if self.world_events is not None:
+            self.world_events.tick()
 
     def reset(self) -> None:
         """Discard the previous connection's state so this client can reconnect.
@@ -1027,6 +1049,8 @@ class AotClient:
         # flag first so the emitted status reports logged_in=false.
         if state in (ConnState.DISCONNECTED, ConnState.TIMED_OUT, ConnState.REJECTED):
             self._logged_in = False
+            if self.world_events is not None:
+                self.world_events.on_disconnect()
         self._set_connection(state.value)
 
     def _set_connection(self, state: Optional[str] = None) -> None:

@@ -155,6 +155,10 @@ class GameConnectionPhases:
         self.track_objects = track_objects
         from .telemetry import ObjectRegistry
         self.registry = ObjectRegistry() if track_objects else None
+        # Observer of every COMMITTED ghost change (world events): called after a whole ghost section
+        # decoded, as on_ghost_commit(op, ghost_id, class_name, fields, is_new) with op "update" or
+        # "remove". Only fires with tracking on (the values come from the decode sink).
+        self.on_ghost_commit: Optional[Callable[[str, int, str, dict, bool], None]] = None
         # Wire the event-side registry population (GhostAlwaysObjectEvent initial
         # state + SimDataBlockEvent shape names) when tracking is on.
         self.events.object_registry = self.registry if track_objects else None
@@ -702,6 +706,10 @@ class GameConnectionPhases:
                     registry_ops.append(
                         lambda _gid=ghost_id: self.registry.remove(_gid)
                     )
+                if self.on_ghost_commit is not None:
+                    registry_ops.append(
+                        lambda _gid=ghost_id: self._notify_ghost("remove", _gid, "", {}, False)
+                    )
                 continue
             class_id = _staged_class(ghost_id)
             is_new = class_id is None
@@ -734,6 +742,12 @@ class GameConnectionPhases:
                         )
                     )
                 )
+                if self.on_ghost_commit is not None:
+                    registry_ops.append(
+                        lambda _gid=ghost_id, _name=name, _sink=sink, _new=is_new: (
+                            self._notify_ghost("update", _gid, _name, _sink.fields, _new)
+                        )
+                    )
 
         # Whole section parsed cleanly -> commit.
         if bs.error:
@@ -745,6 +759,15 @@ class GameConnectionPhases:
                 self._ghost_classes[gid] = v
         for op in registry_ops:
             op()
+
+    def _notify_ghost(self, op: str, ghost_id: int, class_name: str, fields: dict, is_new: bool) -> None:
+        cb = self.on_ghost_commit
+        if cb is None:
+            return
+        try:
+            cb(op, ghost_id, class_name, fields, is_new)
+        except Exception:
+            logger.exception("on_ghost_commit hook raised")
 
     # ------------------------------------------------------------------ #
     # Packet body -- WRITE (client -> server)

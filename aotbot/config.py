@@ -141,6 +141,12 @@ class Config:
     # would be invisible to the bot). Default on (matches the long-standing
     # login-time behavior); set false to stay in player control.
     aot_auto_drop_camera_at_player: bool = True
+    # World events (needs aot_track_objects): push `weather` (rain/snow start/step/end) and
+    # `meteor_shower` (start/end with counts + spawn summary) events. Default on.
+    aot_world_events: bool = True
+    # Add the full per-meteor / per-Autunite lists to each meteor_shower end event (off by default:
+    # ~1000 entries per shower; the always-on summary covers counts and the spawn area).
+    aot_meteor_detail: bool = False
 
     @classmethod
     def load(
@@ -214,6 +220,12 @@ class Config:
             env.get("AOT_AUTO_DROP_CAMERA_AT_PLAYER", "true"),
             var="AOT_AUTO_DROP_CAMERA_AT_PLAYER",
         )
+        world_events = _str2bool(
+            env.get("AOT_WORLD_EVENTS", "true"), var="AOT_WORLD_EVENTS"
+        )
+        meteor_detail = _str2bool(
+            env.get("AOT_METEOR_DETAIL", "false"), var="AOT_METEOR_DETAIL"
+        )
         create_user = _str2bool(
             env.get("AOT_CREATE_USER", "false"), var="AOT_CREATE_USER"
         )
@@ -264,6 +276,8 @@ class Config:
             aot_skip_lighting=skip_lighting,
             aot_track_objects=track_objects,
             aot_auto_drop_camera_at_player=auto_drop_camera,
+            aot_world_events=world_events,
+            aot_meteor_detail=meteor_detail,
         )
         cfg._validate()
 

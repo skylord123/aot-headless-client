@@ -243,6 +243,9 @@ class EventManager:
         # consumed for alignment EITHER WAY; we only POPULATE the registry when on.
         self.object_registry = None
         self.track_objects = False
+        # World-events observer (set by the client): on_ghost_commit(op, ghost_id, class_name,
+        # fields, is_new), like GameConnectionPhases.on_ghost_commit, for GhostAlways objects.
+        self.on_ghost_commit = None
 
     # ------------------------------------------------------------------ #
     # Handler registration / dispatch
@@ -857,6 +860,11 @@ class EventManager:
                 else f"<{class_id}>"
             )
             self.object_registry.update_from_sink(ghost_id, name, sink, is_new=True)
+            if self.on_ghost_commit is not None:
+                try:
+                    self.on_ghost_commit("update", ghost_id, name, sink.fields, True)
+                except Exception:
+                    logger.exception("on_ghost_commit hook raised")
 
     def _read_sim_datablock_event(self, bs: BitStream) -> None:
         """SimDataBlockEvent::unpack (AoT @ VA 0x45a260).

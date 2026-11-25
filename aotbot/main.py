@@ -206,6 +206,10 @@ async def _main(config: Config, interactive: bool = False) -> None:
 
     client.on_control_change = on_control_change
 
+    # World events: `weather` (rain/snow start/step/end) and `meteor_shower` (start/end + counts and
+    # spawn summary), already in the outbound {"action": ...} shape. See docs/world-events.md.
+    client.on_world_event = forward
+
     # ---- inbound: action handlers (shared by both transports) ----------- #
     # The actual game-side behavior lives here, expressed against plain Python
     # values. Each transport adapts its own wire format onto these: Node-RED
@@ -388,6 +392,7 @@ async def _main(config: Config, interactive: bool = False) -> None:
                     if client.conn is None or not client.conn.is_connected:
                         log.info("connection closed")
                         break
+                    client.tick_world_events()
                     await asyncio.wait([asyncio.create_task(stop.wait())], timeout=1.0)
             else:
                 log.error("connection failed")

@@ -139,6 +139,8 @@ Emitted asynchronously as game state changes:
 | `login_result`     | `success` (bool), `detail`              | Outcome of a login attempt.                      |
 | `connection_state` | `state` (str), `logged_in` (bool)       | Connection lifecycle / login change. Also requestable on demand — see [Connection state](#connection-state). |
 | `sync_clock`       | `uptime_seconds` (number), `received_at` (unix seconds) | Server-reported uptime, emitted on connect (`clientCmdSyncClock`). See [Server clock sync](#server-clock-sync). |
+| `weather`          | `event` (`start`/`step`/`end`), `type` (`rain`/`snow`), `drops`, ... | A storm starting, stepping down or ending (needs `AOT_TRACK_OBJECTS`). See [docs/world-events.md](world-events.md). |
+| `meteor_shower`    | `event` (`start`/`end`); `end` adds `meteors`, `autunite`, `spawn_area`, ... | A meteor shower starting / ending, with counts and a spawn summary. See [docs/world-events.md](world-events.md). |
 
 #### Connection state
 
