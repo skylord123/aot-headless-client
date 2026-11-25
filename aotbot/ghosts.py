@@ -24,6 +24,7 @@ caller (phases) turns it into an AlignmentError that logs exactly what blocked.
 from __future__ import annotations
 
 import logging
+import struct
 
 from .bitstream import BitStream
 from . import telemetry
@@ -1593,7 +1594,11 @@ def _unpack_item(bs: BitStream, is_new: bool) -> None:
             _read_point3f(bs)     # rotation axis [+0x11c] (0x45e74f)
         bs.read_flag()            # rotate-direction bool -> +/-1.0 (0x45e759)
         bs.read_bytes(4)          # read(4) (0x45e7b5)
-        bs.read_string()          # readString (0x45e7fb)
+        # readString (0x45e7fb) = the item's NAME ("Autunite", "Corprolite", ...): verified against all
+        # 98 new items of the 2026-11-24 meteor-shower capture (engine-decoded `name` field).
+        item_name = bs.read_string()
+        if item_name:
+            telemetry.emit("name", item_name)
     if bs.read_flag():            # block 2 (0x45e80c)
         bs.read_int(14)           # mount ghost id (0x45e844)
     if bs.read_flag():            # block 3 (0x45e89a)
@@ -1637,15 +1642,25 @@ def _unpack_projectile(bs: BitStream, is_new: bool) -> None:
         cp, cp_world = _read_compressed_point(bs)   # initial position (0x476c51)
         if cp is not None and cp_world:
             telemetry.emit("position", cp)
+            telemetry.emit("initial_position", cp)
         if bs.read_flag():                # flag B (0x476d72)
-            _emit_rotation(_read_normal_vector(bs, 10))  # (0x476d91)
-            bs.read_int(13)               # (0x476d9a)
-        bs.read_int(12)                   # (0x476d04)
+            direction = _read_normal_vector(bs, 10)   # (0x476d91)
+            _emit_rotation(direction)
+            # (0x476d9a) speed in 1/32 m/s: 3263 for the capture's 101.99 m/s (all 1024 meteors match)
+            speed = bs.read_int(13) / 32.0
+            if direction is not None:
+                telemetry.emit("velocity", tuple(c * speed for c in direction))
+                telemetry.emit("speed", speed)
+        # mCurrTick (0x476d04): ticks (32 ms) since the projectile was created -- lets a receiver work
+        # back to the spawn point (position - velocity * ticks * 0.032).
+        telemetry.emit("curr_tick", bs.read_int(12))
         if bs.read_flag():                # flag C (0x476ddc)
             bs.read_int(15)               # (0x476e06)
             bs.read_int(3)                # (0x476e24)
     if bs.read_flag():                    # flag D "explosion" (0x476e8e)
-        telemetry.emit_point3f("position", _read_point3f(bs))  # (0x476e9f)
+        raw = _read_point3f(bs)           # (0x476e9f)
+        telemetry.emit_point3f("position", raw)
+        telemetry.emit_point3f("explosion_position", raw)
         _read_point3f(bs)                 # explosion normal (0x476eaa)
         bs.read_bytes(4)                  # collideHitType U32 (0x476ebd)
     if bs.read_flag():                    # flag E "bounce" (0x476f13)
@@ -1681,13 +1696,18 @@ def _unpack_precipitation(bs: BitStream, is_new: bool) -> None:
     storm parameters + toggle bits."""
     _unpack_game_base(bs, is_new)     # parent (0x456da0)
     if bs.read_flag():                # flag1 (0x4bbfb1)
-        for _ in range(9):
-            bs.read_bytes(4)          # 9 x read(4) (0x4bbfe2..0x4bc0a2)
+        # The first read(4) (+0x4fc) is numDrops (S32): verified against every Precipitation of the
+        # 2026-11-24/25 long-run captures (engine-decoded `numDrops`). The engine multiplies it by the
+        # flag2 percentage (+0x500) for the drops it draws.
+        raw = bs.read_bytes(4)
+        telemetry.emit("num_drops", struct.unpack("<i", raw)[0])
+        for _ in range(8):
+            bs.read_bytes(4)          # the other 8 x read(4) (0x4bbfe2..0x4bc0a2)
         bs.read_flag()                # +0x524 (0x4bc0be)
         bs.read_flag()                # +0x525 (0x4bc0f2)
         bs.read_flag()                # +0x526 (0x4bc126)
     if bs.read_flag():                # flag2 (0x4bc157)
-        bs.read_bytes(4)              # +0x500 (0x4bc18c)
+        telemetry.emit("percentage", struct.unpack("<f", bs.read_bytes(4))[0])  # +0x500 (0x4bc18c)
     if bs.read_flag():                # flag3 (0x4bc1a7)
         bs.read_bytes(4)              # [esp+0x14] (0x4bc1dc)
         bs.read_bytes(4)              # [esp+0x18] (0x4bc1ea) -> 0x4bb750 (0 bits)
