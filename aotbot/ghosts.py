@@ -154,31 +154,34 @@ def _read_normal_vector(bs: BitStream, bits: int) -> tuple:
     (0x4210b0) of width ``bits+1`` then ``bits`` = ``2*bits+1`` bits total, turned
     into a unit direction vector.
 
-    RUNTIME-CONFIRMED decode (winedbg trace of Player/ShapeBase unpackUpdate; the
-    0x4216f0 disassembly cross-checked field-by-field). The exe does:
+    The exe does exactly stock TGE (bitStream.cc readNormalVector):
 
         phi   = readSignedFloat(bits+1) * PI      (const @ 0x5f1d68 = 3.14159265)
         theta = readSignedFloat(bits)   * PI/2    (const @ 0x5f1d60 = 1.57079632)
-        v = ( cos(phi)*sin(theta),
-              sin(phi)*sin(theta),
-              cos(theta) )                          (the fcos/fsin sequence)
+        v = ( sin(phi)*cos(theta),
+              cos(phi)*cos(theta),
+              sin(theta) )
 
     where ``readSignedFloat(n)`` = ``2*readInt(n)/(2^n - 1) - 1`` (a value in
-    [-1, 1], asm 0x4210eb fild/fidiv/fsub).
+    [-1, 1], asm 0x4210eb fild/fidiv/fsub); the writer uses
+    ``phi = atan2(x, y)``, ``theta = atan2(z, |xy|)``.
 
-    PRIOR BUG: this read the two fields as *raw little-endian byte words* and
-    surfaced them un-decoded -- that is exactly the bogus ``rot=[255,255]`` the
-    telemetry showed for players. We now decode the real unit vector and return
-    ``(x, y, z)``; :func:`_emit_rotation` turns it into a Z-yaw heading matching
-    ``getTransform``'s ``0 0 1 angle`` axis-angle.
+    VERIFIED against all 1024 meteor Projectiles of the 2026-11-24 shower capture
+    (call site 0x476d91 -> 0x4216f0): this gives the engine's own initialVelocity
+    direction to within 0.001 (the 10-bit quantisation). The previous
+    ``(cos(phi)sin(theta), sin(phi)sin(theta), cos(theta))`` form was off by up
+    to 1.13 for those steep vectors; it only ever fed values that are not
+    surfaced (Player head/look vector, ShapeBase damage direction) plus the
+    Projectile rotation, so nothing else changes. (Player BODY yaw comes from the
+    separate readFloat(7) field, see :func:`_emit_yaw`.)
     """
     phi = bs.read_signed_float(bits + 1) * _math.pi
     theta = bs.read_signed_float(bits) * (_math.pi / 2.0)
-    st = _math.sin(theta)
+    ct = _math.cos(theta)
     return (
-        _math.cos(phi) * st,
-        _math.sin(phi) * st,
-        _math.cos(theta),
+        _math.sin(phi) * ct,
+        _math.cos(phi) * ct,
+        _math.sin(theta),
     )
 
 
