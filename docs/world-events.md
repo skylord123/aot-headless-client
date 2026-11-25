@@ -31,7 +31,7 @@ Measured on the official server 2026-11-24/25 (long-run recording, two clients):
 | ------- | ---- | ------ |
 | `start` | the first Precipitation of a storm appears | `type` (`rain`/`snow`, or `unknown` for an unexpected datablock), `drops`, `joined_mid_storm`, `time` |
 | `step`  | the storm's object is replaced (or its drop count changes) | `type`, `drops`, `previous_drops`, `time` |
-| `end`   | the last object is gone with no replacement for 8 s | `type`, `datablock_id`, `start_drops` (`null` if joined mid-storm), `steps` (every drop count, in order), `started`, `ended`, `duration` (s), `joined_mid_storm`, `ended_while_disconnected`, `time` |
+| `end`   | the last object is gone with no replacement for 8 s | `type`, `datablock_id`, `start_drops` (`null` if joined mid-storm), `steps` (every drop count, in order), `started`, `ended`, `duration` (s), `joined_mid_storm`, `ended_while_disconnected`, `ended_by_shutdown`, `time` |
 
 ```json
 {"action": "weather", "event": "end", "type": "rain", "datablock_id": 287,
@@ -58,7 +58,8 @@ The `end` event always carries a compact summary:
 | `spawn_area` | `{"x": [min, max], "y": [min, max], "z": [min, max], "meteors": n}`: where the meteors were created (each one worked back from its position, velocity and age) |
 | `velocity`, `speed` | mean velocity vector and mean speed (m/s) |
 | `joined_mid_shower` | the shower was already falling when the bot (re)connected |
-| `interrupted` | the connection dropped during the shower: meteors that fell meanwhile are missing, so the counts are incomplete |
+| `interrupted` | the connection dropped during the shower (or the bot shut down): meteors that fell meanwhile are missing, so the counts are incomplete |
+| `ended_by_shutdown` | the bot was shutting down while the shower was still open |
 
 With `AOT_METEOR_DETAIL=true` it also has `detail`: `meteors` (each meteor's `time`, `spawn`,
 `velocity`, `impact`) and `autunite` (every Autunite seen during the shower: `time`, `position`,
@@ -83,18 +84,23 @@ The ids are `AOT_RAIN_DATABLOCK` (287), `AOT_SNOW_DATABLOCK` (288) and `AOT_METE
 
 ## Reconnects
 
-Ghost ids start over on every connection. The Precipitation is scope-always, so a reconnected server
-re-sends it in the GhostAlwaysObjectEvent burst, before normal ghosting starts (however long the world
-takes to load). Anything from that burst, or from the first 10 s of normal ghosting, was already there
-(`joined_mid_storm` / `joined_mid_shower`).
+Ghost ids start over on every connection. After the GhostAlwaysObjectEvent burst (fixed world objects;
+it does not include the weather), normal ghosting sends everything already in scope; the Precipitation
+comes early in that flood (ghost 6, about 2 s in, in `tools/captures/combat_session.jsonl`). Anything
+from the burst, or from the first 60 s of normal ghosting, counts as already there
+(`joined_mid_storm` / `joined_mid_shower`), so a storm or shower that really starts in that first
+minute is reported as joined mid-way.
 
-- **A storm** open when the connection dropped continues if the burst brings back a Precipitation of
-  the same kind, no heavier than before. If it isn't there 10 s after normal ghosting starts, the
-  storm ends with `ended_while_disconnected: true` and `ended` = when it was last seen (the drop).
+- **A storm** open when the connection dropped continues if, within those 60 s, the server shows a
+  Precipitation of the same kind whose drops are the old count minus a multiple of 1000 (storms only
+  ever step down by exactly 1000). Otherwise it ends with `ended_while_disconnected: true` and
+  `ended` = when it was last seen; any other storm then starts as a new one.
 - **A meteor shower** stays open across a drop and continues if meteors keep falling after the
   reconnect (one shower, not two); if none come within 2 min of the last one it ends. Either way its
-  end has `interrupted: true`.
-- On shutdown the bot sends the end of anything still open.
+  end has `interrupted: true`. Autunite that was already lying there is re-sent after a reconnect
+  and then shows up in `autunite_elsewhere` (its impact was before the drop), so `autunite` stays right.
+- The tracker ticks once a second for the whole run, also while disconnected, so ends are sent on
+  time. On shutdown the bot sends the end of anything still open, with `ended_by_shutdown: true`.
 
 Intervals (grace periods, gaps) use a monotonic clock, so a host clock change can't stall them; the
 event times are wall-clock.

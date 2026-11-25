@@ -97,10 +97,10 @@ def replay_storms():
         return ids[obj]
 
     # After a reconnect the world arrives once the mission is re-sent (about a minute during the
-    # 2026-11-25 stalls): first the GhostAlways burst -- which carries the Precipitation (scope-always;
-    # it is ghost 6 of that burst in tools/captures/combat_session.jsonl) -- then normal ghosting. The
-    # logger rows show only the Precipitation, so a reconnect's first Precipitation row is delivered
-    # as op "always" followed by the first normal ghost; with a clear sky, normal ghosting starts 60 s on.
+    # 2026-11-25 stalls): the GhostAlways burst (no Precipitation in it), then normal ghosting, which
+    # sends the Precipitation early (ghost 6, ~2 s after normal ghosting started, in
+    # tools/captures/combat_session.jsonl). The logger rows show only the Precipitation, so normal
+    # ghosting is started 2 s before a reconnect's first Precipitation row (60 s on with a clear sky).
     burst_due = None
     def normal_ghosting():
         we.on_ghost("update", 1, "StaticShape", {}, True)
@@ -120,11 +120,12 @@ def replay_storms():
             burst_due = r["t"] + 60
         elif r["op"] == "new":
             fields = {"datablock_id": r["datablock_id"], "num_drops": r["num_drops"]}
-            if burst_due is not None:          # part of the reconnect's GhostAlways burst
-                we.on_ghost("always", gid(r["obj"]), "Precipitation", fields, True)
+            if burst_due is not None:          # the reconnect's initial flood: started ~2 s earlier
+                t = clock.t
+                clock.t = t - 2
                 normal_ghosting(); burst_due = None
-            else:
-                we.on_ghost("update", gid(r["obj"]), "Precipitation", fields, True)
+                clock.t = t
+            we.on_ghost("update", gid(r["obj"]), "Precipitation", fields, True)
         elif r["op"] == "remove":
             we.on_ghost("remove", gid(r["obj"]), "", {}, False)
     for _ in range(30):
@@ -271,7 +272,9 @@ def test_storm_that_ended_while_disconnected():
     clock.t += 120
     we.on_connected()
     we.on_ghost("update", 3, "StaticShape", {}, True)   # back, but no Precipitation any more
-    settle(we, clock, 20)
+    settle(we, clock, 55)
+    assert [e["event"] for e in out] == ["start"]          # still waiting: the initial flood may bring it
+    settle(we, clock, 10)
     assert [e["event"] for e in out] == ["start", "end"]
     assert out[-1]["ended_while_disconnected"] is True and out[-1]["ended"] == lost_at
 
@@ -436,16 +439,43 @@ def test_a_new_storm_of_another_kind_inside_the_grace_is_a_new_storm():
     assert out[1]["steps"] == [500]
 
 
-def test_precipitation_from_the_ghost_always_burst_is_an_already_running_storm():
+def test_precipitation_in_the_initial_flood_is_an_already_running_storm():
     we, clock, out = make()
-    clock.t += 5
-    we.on_ghost("always", 6, "Precipitation", {"datablock_id": RAIN, "num_drops": 1543}, True)
+    we.on_ghost("always", 3, "Sky", {}, True)
+    we.on_ghost("update", 4, "StaticShape", {}, True)
+    clock.t += 2
+    we.on_ghost("update", 6, "Precipitation", {"datablock_id": RAIN, "num_drops": 1543}, True)
     assert out[0]["event"] == "start" and out[0]["joined_mid_storm"] is True
 
 
+def test_an_unrelated_lighter_storm_after_an_outage_is_a_new_storm():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 2500)
+    we.on_disconnect()
+    clock.t += 3600                                        # an hour away
+    we.on_connected()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 2
+    precip(we, 55, 837)                                    # 2500 - 837 is not a multiple of 1000
+    events = [(e["event"], e.get("drops"), e.get("ended_while_disconnected")) for e in out]
+    assert events == [("start", 2500, None), ("end", None, True), ("start", 837, None)]
+
+
+def test_in_place_drop_increase_is_ignored():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 1500)
+    precip(we, 10, 1800, new=False)
+    precip(we, 10, 1500, new=False)
+    assert [e["event"] for e in out] == ["start"]
+
+
 def test_storm_survives_a_reconnect_with_a_slow_world_load():
-    # the reconnected server takes over a minute before ghosting; the storm still comes back in its
-    # GhostAlways burst and continues instead of being split
+    # the reconnected server takes over a minute before ghosting; the storm comes back 12 s into normal
+    # ghosting and continues instead of being split
     we, clock, out = make()
     we.on_ghost("update", 1, "StaticShape", {}, True)
     clock.t += 60
@@ -454,9 +484,11 @@ def test_storm_survives_a_reconnect_with_a_slow_world_load():
     clock.t += 30
     we.on_connected()
     settle(we, clock, 70)                                  # loading: no ghosts yet
-    we.on_ghost("always", 4, "Precipitation", {"datablock_id": RAIN, "num_drops": 1500}, True)
+    we.on_ghost("always", 4, "Sky", {}, True)              # the GhostAlways burst
     we.on_ghost("update", 1, "StaticShape", {}, True)      # normal ghosting starts
-    settle(we, clock, 30)
+    settle(we, clock, 12)
+    we.on_ghost("update", 6, "Precipitation", {"datablock_id": RAIN, "num_drops": 1500}, True)
+    settle(we, clock, 90)
     assert [e["event"] for e in out] == ["start", "step"]
     assert out[-1]["drops"] == 1500
 
@@ -481,7 +513,45 @@ def test_flush_closes_open_storm_and_shower():
     clock.t += 60
     precip(we, 10, 1500)
     meteor(we, 20)
+    clock.t += 5
     we.flush()
-    ends = [e for e in out if e["event"] == "end"]
-    assert {e["action"] for e in ends} == {"weather", "meteor_shower"}
+    ends = {e["action"]: e for e in out if e["event"] == "end"}
+    assert ends["weather"]["ended_by_shutdown"] is True and ends["weather"]["ended_while_disconnected"] is False
+    assert ends["weather"]["ended"] == clock.t
+    assert ends["meteor_shower"]["ended_by_shutdown"] is True and ends["meteor_shower"]["interrupted"] is True
     assert we.storm is None and we.shower is None
+
+
+def test_flush_of_a_storm_lost_in_an_outage_ends_it_when_it_was_lost():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 1500)
+    we.on_disconnect()
+    lost = clock.t
+    clock.t += 500
+    we.flush()
+    end = out[-1]
+    assert end["ended"] == lost and end["ended_while_disconnected"] is True and end["ended_by_shutdown"] is False
+
+
+def test_client_wiring_reports_disconnects_and_ghost_always():
+    from aotbot.client import AotClient
+    from aotbot.config import Config
+    from aotbot.netconn import ConnState
+    cfg = Config.load(env={"AOT_USERNAME": "x", "AOT_PASSWORD": "y", "AOT_TRACK_OBJECTS": "true"}, dotenv_path="/nonexistent")
+    c = AotClient(cfg)
+    assert c.world_events is not None
+    assert c.phases.on_ghost_commit == c.world_events.on_ghost
+    assert c.events.on_ghost_commit == c.world_events.on_ghost
+    got = []
+    c.on_world_event = got.append
+    c.world_events.on_ghost("update", 1, "StaticShape", {}, True)
+    c.world_events.clock = c.world_events.mono = (lambda: 1e9)
+    c.world_events.on_ghost("update", 10, "Precipitation", {"datablock_id": 287, "num_drops": 900}, True)
+    c._on_conn_state(ConnState.DISCONNECTED)
+    assert c.world_events.storm.disconnected_at is not None
+    c.reset()                                              # the stack is rebuilt, the tracker rewired
+    assert c.phases.on_ghost_commit == c.world_events.on_ghost
+    c.flush_world_events()
+    assert [e["event"] for e in got] == ["start", "end"]

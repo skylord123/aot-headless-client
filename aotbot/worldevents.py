@@ -9,8 +9,9 @@ tracking (``AOT_TRACK_OBJECTS``): the values come from the decode sink.
 
 How the official server does it (measured 2026-11-24/25; docs/world-events.md):
 
-* **Weather** is one ``Precipitation`` object at a time, world-wide and scope-always (it arrives in a
-  connection's GhostAlways burst). Every weather tick (62.4 s real) a running storm usually (75 %)
+* **Weather** is one ``Precipitation`` object at a time, world-wide. It arrives through normal
+  ghosting, early (ghost 6, ~2 s after normal ghosting started, in tools/captures/combat_session.jsonl),
+  not in the GhostAlwaysObjectEvent burst. Every weather tick (62.4 s real) a running storm usually (75 %)
   replaces its object with a new one 1000 drops lighter, or ends when that would reach <= 0;
   otherwise the same object stays another tick. Datablock 287 = rain, 288 = snow. So: first object
   = ``start``, each replacement = ``step``, last one removed with no replacement = ``end``.
@@ -21,9 +22,9 @@ How the official server does it (measured 2026-11-24/25; docs/world-events.md):
   (always), and with ``detail`` on the full per-meteor / per-Autunite lists.
 
 Reconnects: ghost ids start over on a new connection. A storm in progress is kept open across a drop:
-if the reconnected server is still showing that storm (a Precipitation of the same kind in the new
-connection's GhostAlways burst) it continues, otherwise it is ended once normal ghosting has started
-with ``ended_while_disconnected``. A meteor shower is kept open too and continues if meteors still
+if the reconnected server is still showing that storm (a Precipitation of the same kind within
+``rejoin_settle`` seconds of normal ghosting starting, whose drops are the old count minus a multiple of
+1000) it continues, otherwise it is ended then with ``ended_while_disconnected``. A meteor shower is kept open too and continues if meteors still
 fall after the reconnect; its end then has ``interrupted`` set (meteors that fell while we were away
 are missing from the counts). Intervals use a monotonic clock; event times are wall-clock.
 """
@@ -39,6 +40,15 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 logger = logging.getLogger("aotbot.worldevents")
 
 TICK_SECONDS = 0.032          # Projectile tick (mCurrTick units)
+MAX_LIST = 5000               # cap on per-shower lists (a real shower has ~1024 meteors)
+STORM_STEP = 1000             # every measured storm step is exactly 1000 drops
+
+
+def _continues(last: Optional[int], drops: Optional[int]) -> bool:
+    """Can a storm at ``last`` drops be showing ``drops`` now? Only by stepping down 0, 1000, 2000, ..."""
+    if last is None or drops is None:
+        return True
+    return drops <= last and (last - drops) % STORM_STEP == 0
 
 Vec = Tuple[float, float, float]
 
@@ -101,7 +111,7 @@ class WorldEvents:
         shower_gap: float = 20.0,
         shower_reconnect_grace: float = 120.0,
         storm_end_grace: float = 8.0,
-        rejoin_settle: float = 10.0,
+        rejoin_settle: float = 60.0,
         rejoin_timeout: float = 90.0,
         impact_radius: float = 1.0,
         clock: Callable[[], float] = time.time,
@@ -129,7 +139,8 @@ class WorldEvents:
         self._warned: Set[Any] = set()
         # The current connection's ghost phase: None (no ghost yet), "always" (its GhostAlways burst)
         # or "normal" (normal ghosting has started). Objects from the GhostAlways burst, or in the first
-        # rejoin_settle seconds of normal ghosting, were already there before we (re)connected.
+        # rejoin_settle seconds of normal ghosting (the initial flood that sends everything already in
+        # scope), were already there before we (re)connected.
         self._phase: Optional[str] = None
         self._first_ghost_mono: Optional[float] = None
         self._normal_mono: Optional[float] = None
@@ -225,12 +236,18 @@ class WorldEvents:
             logger.exception("world events: tick raised")
 
     def flush(self) -> None:
-        """Shutting down: close whatever is open (as interrupted / ended now)."""
-        if self.storm is not None:
-            self._end_storm(self.clock(), ended_while_disconnected=True)
+        """Shutting down: close whatever is open, flagged ``ended_by_shutdown`` (its real end is not
+        known). A storm already gone (removed, or lost in a disconnect) ends at that time instead."""
+        st = self.storm
+        if st is not None:
+            if st.disconnected_at is not None:
+                self._end_storm(st.disconnected_at, ended_while_disconnected=True)
+            elif st.removed_at is not None:
+                self._end_storm(st.removed_at, ended_while_disconnected=False)
+            else:
+                self._end_storm(self.clock(), ended_while_disconnected=False, by_shutdown=True)
         if self.shower is not None:
-            self.shower.had_disconnect = True
-            self._end_shower()
+            self._end_shower(by_shutdown=True)
 
     # -- weather --------------------------------------------------------- #
 
@@ -263,8 +280,8 @@ class WorldEvents:
         last = st.steps[-1] if st is not None and st.steps else None
         if not is_new:
             # an update: only the object showing the storm now can change it (the old one may still get
-            # an update after its replacement arrived)
-            if st is not None and gid == st.ghost_id and drops is not None and drops != last:
+            # an update after its replacement arrived), and storms only ever get lighter
+            if st is not None and gid == st.ghost_id and drops is not None and (last is None or drops < last):
                 self._step(st, drops)
             return
         if st is None:
@@ -273,7 +290,7 @@ class WorldEvents:
         if st.disconnected_at is not None and st.ghost_id is None:
             # the first Precipitation after a reconnect: the same storm if it is the same kind and no
             # heavier than when we left
-            if kind == st.kind and (drops is None or last is None or drops <= last):
+            if kind == st.kind and _continues(last, drops):
                 st.disconnected_at = None
                 st.removed_at = st.removed_mono = None
                 st.ghost_id = gid
@@ -283,8 +300,8 @@ class WorldEvents:
             self._end_storm(st.disconnected_at, ended_while_disconnected=True)
             self._start_storm(gid, kind, db, drops, pre)
             return
-        if kind != st.kind or (drops is not None and last is not None and drops > last):
-            # not a replacement (storms only ever get lighter, and never change kind): a new storm
+        if kind != st.kind or not _continues(last, drops):
+            # not a replacement (a storm keeps its kind and only steps down by exactly 1000): a new storm
             self._end_storm(st.removed_at if st.removed_at is not None else self.clock(),
                             ended_while_disconnected=False)
             self._start_storm(gid, kind, db, drops, pre)
@@ -301,7 +318,7 @@ class WorldEvents:
         self._emit({"action": "weather", "event": "step", "type": st.kind, "drops": drops,
                     "previous_drops": previous, "time": self.clock()})
 
-    def _end_storm(self, ended: float, *, ended_while_disconnected: bool) -> None:
+    def _end_storm(self, ended: float, *, ended_while_disconnected: bool, by_shutdown: bool = False) -> None:
         st = self.storm
         self.storm = None
         if st is None:
@@ -311,15 +328,23 @@ class WorldEvents:
             "start_drops": st.start_drops, "steps": list(st.steps),
             "started": st.started, "ended": ended, "duration": round(max(0.0, ended - st.started), 3),
             "joined_mid_storm": st.joined_mid_storm,
-            "ended_while_disconnected": ended_while_disconnected, "time": self.clock(),
+            "ended_while_disconnected": ended_while_disconnected, "ended_by_shutdown": by_shutdown,
+            "time": self.clock(),
         })
 
     # -- meteors --------------------------------------------------------- #
 
     def _is_meteor(self, f: Dict[str, Any]) -> bool:
-        if f.get("datablock_id") != self.meteor_datablock:
-            return False
         vel = f.get("velocity")
+        if f.get("datablock_id") != self.meteor_datablock:
+            # something else falling like a meteor (the meteors may have been renumbered): say so once
+            if vel is not None and vel[2] < -80 and 90 <= (f.get("speed") or 0) <= 120 \
+                    and ("meteor-db", f.get("datablock_id")) not in self._warned:
+                self._warned.add(("meteor-db", f.get("datablock_id")))
+                logger.warning("world events: Projectile datablock %s falls like a meteor (velocity %s) but the "
+                               "meteor datablock is %s -- set AOT_METEOR_DATABLOCK if meteors were renumbered",
+                               f.get("datablock_id"), vel, self.meteor_datablock)
+            return False
         if vel is None:
             return True                      # motion not in this update; the datablock is all we have
         speed = f.get("speed") or math.sqrt(sum(c * c for c in vel))
@@ -364,7 +389,7 @@ class WorldEvents:
                     sh.vel_sum[k] += vel[k]
                 sh.speed_sum += f.get("speed") or math.sqrt(sum(c * c for c in vel))
                 sh.vel_count += 1
-            if self.detail:
+            if self.detail and len(sh.detail_meteors) < MAX_LIST:
                 sh.detail_meteors.append({"time": round(now, 3), "spawn": _r(spawn), "velocity": _r(vel), "impact": None})
             # a meteor first sent after it already hit carries its explosion in this same update
         idx = self._meteor_ghosts.get(gid)
@@ -374,9 +399,10 @@ class WorldEvents:
         ex = f.get("explosion_position")
         if ex is None or idx in sh.exploded:
             return
-        sh.exploded.add(idx)
         impact = [tuple(ex), False]
-        sh.impact_points.append(impact)
+        sh.exploded.add(idx)
+        if len(sh.impact_points) < MAX_LIST:
+            sh.impact_points.append(impact)
         if self.detail and idx < len(sh.detail_meteors):
             sh.detail_meteors[idx]["impact"] = _r(ex)
         # an Autunite that showed up just before its impact was reported
@@ -397,14 +423,15 @@ class WorldEvents:
         if pos is None:
             return
         di = None
-        if self.detail:
+        if self.detail and len(sh.detail_autunite) < MAX_LIST:
             sh.detail_autunite.append({"time": round(self.clock(), 3), "position": _r(pos), "at_impact": False})
             di = len(sh.detail_autunite) - 1
         for impact in sh.impact_points:
             if not impact[1] and math.dist(pos, impact[0]) <= self.impact_radius:
                 self._count_autunite(sh, impact, di)
                 return
-        sh.autunite_pending.append([tuple(pos), di])
+        if len(sh.autunite_pending) < MAX_LIST:
+            sh.autunite_pending.append([tuple(pos), di])
 
     def _count_autunite(self, sh: _Shower, impact: List[Any], detail_index: Optional[int]) -> None:
         impact[1] = True
@@ -421,7 +448,7 @@ class WorldEvents:
                 st.removed_at, st.removed_mono = self.clock(), self.mono()
         self._meteor_ghosts.pop(gid, None)
 
-    def _end_shower(self) -> None:
+    def _end_shower(self, by_shutdown: bool = False) -> None:
         sh = self.shower
         self.shower = None
         self._meteor_ghosts.clear()
@@ -443,7 +470,8 @@ class WorldEvents:
             },
             "velocity": None if not sh.vel_count else [round(c / sh.vel_count, 2) for c in sh.vel_sum],
             "speed": None if not sh.vel_count else round(sh.speed_sum / sh.vel_count, 2),
-            "joined_mid_shower": sh.joined_mid_shower, "interrupted": sh.had_disconnect,
+            "joined_mid_shower": sh.joined_mid_shower, "interrupted": sh.had_disconnect or by_shutdown,
+            "ended_by_shutdown": by_shutdown,
             "time": self.clock(),
         }
         if self.detail:

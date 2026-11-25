@@ -377,6 +377,17 @@ async def _main(config: Config, interactive: bool = False) -> None:
         except Exception:  # noqa: BLE001 - never let REPL setup kill the bot
             log.exception("interactive REPL unavailable; continuing headless")
 
+    # World events tick about once a second for the whole run -- also while disconnected or
+    # reconnecting, so a storm / shower cut off by an outage is closed on time, not after it.
+    async def world_events_ticker() -> None:
+        while not stop.is_set():
+            client.tick_world_events()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+    ticker_task = asyncio.create_task(world_events_ticker(), name="world-events-ticker")
+
     target = config.aot_server_host or f"(resolve via master server {config.aot_master_url})"
 
     # Connect -> run-until-drop, optionally looping on AUTO_RECONNECT. With
@@ -392,7 +403,6 @@ async def _main(config: Config, interactive: bool = False) -> None:
                     if client.conn is None or not client.conn.is_connected:
                         log.info("connection closed")
                         break
-                    client.tick_world_events()
                     # wait_for cancels the stop.wait() when it times out; asyncio.wait left one pending
                     # task (and Event waiter) behind every second
                     try:
@@ -424,6 +434,7 @@ async def _main(config: Config, interactive: bool = False) -> None:
             # Fresh protocol stack for the next attempt.
             client.reset()
     finally:
+        ticker_task.cancel()
         if repl_task is not None:
             repl_task.cancel()
         client.flush_world_events()   # close any open storm / shower while the bridges still run
