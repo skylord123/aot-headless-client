@@ -216,7 +216,13 @@ class AotClient:
             self.world_events = WorldEvents(
                 lambda obj: self._emit(self.on_world_event, obj),
                 detail=config.aot_meteor_detail,
+                rain_datablock=config.aot_rain_datablock,
+                snow_datablock=config.aot_snow_datablock,
+                meteor_datablock=config.aot_meteor_datablock,
             )
+        elif config.aot_world_events:
+            logger.warning("AOT_WORLD_EVENTS is on but AOT_TRACK_OBJECTS is off: no weather / meteor "
+                           "shower events will be sent (they need the decoded objects)")
 
         # --- Per-connection protocol stack (rebuilt on each reconnect) ---- #
         self._build_protocol_stack()
@@ -303,7 +309,18 @@ class AotClient:
     def tick_world_events(self) -> None:
         """Let the world-events tracker close storms / showers that have gone quiet (call ~1/s)."""
         if self.world_events is not None:
-            self.world_events.tick()
+            try:
+                self.world_events.tick()
+            except Exception:   # never let it stop the main loop
+                logger.exception("world events tick raised")
+
+    def flush_world_events(self) -> None:
+        """Shutting down: send the end of any storm / shower still open."""
+        if self.world_events is not None:
+            try:
+                self.world_events.flush()
+            except Exception:
+                logger.exception("world events flush raised")
 
     def reset(self) -> None:
         """Discard the previous connection's state so this client can reconnect.

@@ -157,7 +157,8 @@ class GameConnectionPhases:
         self.registry = ObjectRegistry() if track_objects else None
         # Observer of every COMMITTED ghost change (world events): called after a whole ghost section
         # decoded, as on_ghost_commit(op, ghost_id, class_name, fields, is_new) with op "update" or
-        # "remove". Only fires with tracking on (the values come from the decode sink).
+        # "remove" (the GhostAlwaysObjectEvent path in events.py uses op "always"). Only fires with
+        # tracking on (the values come from the decode sink).
         self.on_ghost_commit: Optional[Callable[[str, int, str, dict, bool], None]] = None
         # Wire the event-side registry population (GhostAlwaysObjectEvent initial
         # state + SimDataBlockEvent shape names) when tracking is on.

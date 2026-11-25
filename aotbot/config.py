@@ -147,6 +147,11 @@ class Config:
     # Add the full per-meteor / per-Autunite lists to each meteor_shower end event (off by default:
     # ~1000 entries per shower; the always-on summary covers counts and the spawn area).
     aot_meteor_detail: bool = False
+    # Datablock ids of rain, snow and the meteor projectile on the official server (assigned by its
+    # script order, so a server update could shift them; the bot logs a warning when they look wrong).
+    aot_rain_datablock: int = 287
+    aot_snow_datablock: int = 288
+    aot_meteor_datablock: int = 376
 
     @classmethod
     def load(
@@ -226,6 +231,17 @@ class Config:
         meteor_detail = _str2bool(
             env.get("AOT_METEOR_DETAIL", "false"), var="AOT_METEOR_DETAIL"
         )
+        def _int_env(var: str, default: int) -> int:
+            raw = env.get(var, "")
+            if raw is None or str(raw).strip() == "":
+                return default
+            try:
+                return int(str(raw).strip())
+            except ValueError:
+                raise ConfigError(f"{var} must be an integer, got {raw!r}")
+        rain_db = _int_env("AOT_RAIN_DATABLOCK", 287)
+        snow_db = _int_env("AOT_SNOW_DATABLOCK", 288)
+        meteor_db = _int_env("AOT_METEOR_DATABLOCK", 376)
         create_user = _str2bool(
             env.get("AOT_CREATE_USER", "false"), var="AOT_CREATE_USER"
         )
@@ -278,6 +294,9 @@ class Config:
             aot_auto_drop_camera_at_player=auto_drop_camera,
             aot_world_events=world_events,
             aot_meteor_detail=meteor_detail,
+            aot_rain_datablock=rain_db,
+            aot_snow_datablock=snow_db,
+            aot_meteor_datablock=meteor_db,
         )
         cfg._validate()
 

@@ -862,7 +862,7 @@ class EventManager:
             self.object_registry.update_from_sink(ghost_id, name, sink, is_new=True)
             if self.on_ghost_commit is not None:
                 try:
-                    self.on_ghost_commit("update", ghost_id, name, sink.fields, True)
+                    self.on_ghost_commit("always", ghost_id, name, sink.fields, True)
                 except Exception:
                     logger.exception("on_ghost_commit hook raised")
 

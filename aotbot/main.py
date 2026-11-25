@@ -421,7 +421,9 @@ async def _main(config: Config, interactive: bool = False) -> None:
     finally:
         if repl_task is not None:
             repl_task.cancel()
+        client.flush_world_events()   # close any open storm / shower while the bridges still run
         await client.disconnect("aotbot shutting down")
+        await asyncio.sleep(0.2)      # let the flushed events go out
         await stop_transports()
 
 

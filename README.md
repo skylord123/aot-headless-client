@@ -75,6 +75,7 @@ Loaded from environment variables, seeded from `.env` (shell env wins over
 | `AOT_TRACK_OBJECTS`  | no       | `false`     | Decode the ghost stream into a live object/player registry|
 | `AOT_WORLD_EVENTS`   | no       | `true`      | Push `weather` / `meteor_shower` events (needs `AOT_TRACK_OBJECTS`); see docs/world-events.md |
 | `AOT_METEOR_DETAIL`  | no       | `false`     | Add per-meteor / per-Autunite lists to each `meteor_shower` end event |
+| `AOT_RAIN_DATABLOCK` / `AOT_SNOW_DATABLOCK` / `AOT_METEOR_DATABLOCK` | no | `287` / `288` / `376` | Official datablock ids of rain, snow and the meteor projectile (change only if the server renumbers them) |
 | `NODERED_HOST`       | no       | _(unset)_   | Node-RED TCP bridge host (both host+port required to enable) |
 | `NODERED_PORT`       | no       | _(unset)_   | Node-RED TCP bridge port (both host+port required to enable) |
 | `WEBSOCKET_PORT`     | no       | _(unset)_   | Host a WebSocket server on this port (unset → not started)  |

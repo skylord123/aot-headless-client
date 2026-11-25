@@ -96,31 +96,35 @@ def replay_storms():
             next_gid[0] += 1
         return ids[obj]
 
-    # After a reconnect the world arrives as one burst of ghosts once the mission is re-sent (about a
-    # minute during the 2026-11-25 stalls). The logger rows show only the Precipitation in that burst,
-    # so the burst's first ghost is simulated at the next row's time (or 60 s on, if the sky is clear).
-    first_ghost_due = None
+    # After a reconnect the world arrives once the mission is re-sent (about a minute during the
+    # 2026-11-25 stalls): first the GhostAlways burst -- which carries the Precipitation (scope-always;
+    # it is ghost 6 of that burst in tools/captures/combat_session.jsonl) -- then normal ghosting. The
+    # logger rows show only the Precipitation, so a reconnect's first Precipitation row is delivered
+    # as op "always" followed by the first normal ghost; with a clear sky, normal ghosting starts 60 s on.
+    burst_due = None
+    def normal_ghosting():
+        we.on_ghost("update", 1, "StaticShape", {}, True)
     for r in rows:
-        if first_ghost_due is not None and r["op"] == "new":
-            first_ghost_due = min(first_ghost_due, r["t"])
         # tick through the quiet time up to this row, as the client's 1 s loop does
         while clock.t + 1 < r["t"]:
             clock.t += 1
-            if first_ghost_due is not None and clock.t >= first_ghost_due:
-                we.on_ghost("update", 1, "StaticShape", {}, True); first_ghost_due = None
+            if burst_due is not None and clock.t >= burst_due:
+                normal_ghosting(); burst_due = None
             if connected:
                 we.tick()
         clock.t = r["t"]
-        if first_ghost_due is not None and clock.t >= first_ghost_due:
-            we.on_ghost("update", 1, "StaticShape", {}, True); first_ghost_due = None
         if r["op"] == "disc":
-            we.on_disconnect(); connected = False; ids.clear(); first_ghost_due = None
+            we.on_disconnect(); connected = False; ids.clear(); burst_due = None
         elif r["op"] == "conn":
             we.on_connected(); connected = True
-            first_ghost_due = r["t"] + 60
+            burst_due = r["t"] + 60
         elif r["op"] == "new":
-            we.on_ghost("update", gid(r["obj"]), "Precipitation",
-                        {"datablock_id": r["datablock_id"], "num_drops": r["num_drops"]}, True)
+            fields = {"datablock_id": r["datablock_id"], "num_drops": r["num_drops"]}
+            if burst_due is not None:          # part of the reconnect's GhostAlways burst
+                we.on_ghost("always", gid(r["obj"]), "Precipitation", fields, True)
+                normal_ghosting(); burst_due = None
+            else:
+                we.on_ghost("update", gid(r["obj"]), "Precipitation", fields, True)
         elif r["op"] == "remove":
             we.on_ghost("remove", gid(r["obj"]), "", {}, False)
     for _ in range(30):
@@ -287,7 +291,7 @@ def test_non_meteor_projectiles_and_stray_autunite_are_ignored():
     assert out == []
 
 
-def test_shower_interrupted_by_a_disconnect():
+def test_shower_cut_off_by_a_disconnect_ends_interrupted():
     we, clock, out = make()
     we.on_ghost("update", 1, "StaticShape", {}, True)
     clock.t += 60
@@ -295,8 +299,27 @@ def test_shower_interrupted_by_a_disconnect():
         meteor(we, 100 + g)
         clock.t += 0.04
     we.on_disconnect()
+    assert [e["event"] for e in out] == ["start"]          # kept open: it may go on after a reconnect
+    settle(we, clock, 130)                                 # no meteors again: it ends, interrupted
     assert [e["event"] for e in out] == ["start", "end"]
     assert out[-1]["interrupted"] is True and out[-1]["meteors"] == 50
+
+
+def test_shower_continues_across_a_reconnect():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    for g in range(30):
+        meteor(we, 100 + g); clock.t += 0.04
+    we.on_disconnect()
+    clock.t += 30
+    we.on_connected()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    for g in range(30):
+        meteor(we, 300 + g); clock.t += 0.04
+    settle(we, clock, 25)
+    assert [e["event"] for e in out] == ["start", "end"]   # one shower, not two
+    assert out[-1]["meteors"] == 60 and out[-1]["interrupted"] is True
 
 
 def test_observer_errors_never_escape():
@@ -350,3 +373,115 @@ def test_one_impact_matches_one_autunite():
     autunite(we, 51, (300.1, 200.1, 213.2))              # dropped right on the same spot
     settle(we, clock, 25)
     assert out[-1]["autunite"] == 1 and out[-1]["autunite_elsewhere"] == 1
+
+
+def test_meteor_first_seen_after_it_hit_keeps_its_impact():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    f = {"datablock_id": METEOR, "initial_position": (300, 200, 340), "velocity": (10, 10, -101),
+         "speed": 102, "curr_tick": 40, "explosion_position": (310.0, 210.0, 213.2)}
+    we.on_ghost("update", 10, "Projectile", f, True)       # create update already carrying the explosion
+    autunite(we, 50, (310.0, 210.0, 213.2))
+    settle(we, clock, 25)
+    assert out[-1]["impacts"] == 1 and out[-1]["autunite"] == 1 and out[-1]["autunite_elsewhere"] == 0
+
+
+def test_repeated_explosion_update_counts_once():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    meteor_with_impact(we, 10, (300.0, 200.0, 213.2))
+    we.on_ghost("update", 10, "Projectile", {"explosion_position": (300.0, 200.0, 213.2)}, False)
+    autunite(we, 50, (300.0, 200.0, 213.2))
+    autunite(we, 51, (300.0, 200.0, 213.2))                # a drop on the same spot: one impact, one count
+    settle(we, clock, 25)
+    assert out[-1]["impacts"] == 1 and out[-1]["autunite"] == 1 and out[-1]["autunite_elsewhere"] == 1
+
+
+def test_a_projectile_with_the_meteor_datablock_that_does_not_fall_is_ignored():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    we.on_ghost("update", 10, "Projectile", {"datablock_id": METEOR, "velocity": (40, 0, 2), "speed": 40}, True)
+    settle(we, clock, 25)
+    assert out == []
+
+
+def test_update_to_the_old_object_after_its_replacement_is_ignored():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 2500)
+    clock.t += 62.4
+    precip(we, 11, 1500)                                   # replacement arrives
+    we.on_ghost("update", 10, "Precipitation", {"percentage": 1.0}, False)   # late update to the old one
+    we.on_ghost("remove", 10, "", {}, False)
+    clock.t += 62.4
+    we.on_ghost("remove", 11, "", {}, False)
+    settle(we, clock, 10)
+    assert [e["event"] for e in out] == ["start", "step", "end"] and out[-1]["steps"] == [2500, 1500]
+
+
+def test_a_new_storm_of_another_kind_inside_the_grace_is_a_new_storm():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 500)
+    clock.t += 62.4
+    we.on_ghost("remove", 10, "", {}, False)
+    clock.t += 1
+    precip(we, 11, 3000, db=SNOW)
+    assert [(e["event"], e["type"]) for e in out] == [("start", "rain"), ("end", "rain"), ("start", "snow")]
+    assert out[1]["steps"] == [500]
+
+
+def test_precipitation_from_the_ghost_always_burst_is_an_already_running_storm():
+    we, clock, out = make()
+    clock.t += 5
+    we.on_ghost("always", 6, "Precipitation", {"datablock_id": RAIN, "num_drops": 1543}, True)
+    assert out[0]["event"] == "start" and out[0]["joined_mid_storm"] is True
+
+
+def test_storm_survives_a_reconnect_with_a_slow_world_load():
+    # the reconnected server takes over a minute before ghosting; the storm still comes back in its
+    # GhostAlways burst and continues instead of being split
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 2500)
+    we.on_disconnect()
+    clock.t += 30
+    we.on_connected()
+    settle(we, clock, 70)                                  # loading: no ghosts yet
+    we.on_ghost("always", 4, "Precipitation", {"datablock_id": RAIN, "num_drops": 1500}, True)
+    we.on_ghost("update", 1, "StaticShape", {}, True)      # normal ghosting starts
+    settle(we, clock, 30)
+    assert [e["event"] for e in out] == ["start", "step"]
+    assert out[-1]["drops"] == 1500
+
+
+def test_wall_clock_jump_does_not_stall_closing():
+    wall, mono, out = Clock(), Clock(5000.0), []
+    we = WorldEvents(out.append, clock=wall, mono=mono)
+    we.on_connected()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    mono.t += 60; wall.t += 60
+    meteor(we, 10)
+    wall.t -= 3600                                         # the host clock steps back an hour
+    for _ in range(25):
+        mono.t += 1; wall.t += 1
+        we.tick()
+    assert [e["event"] for e in out] == ["start", "end"]
+
+
+def test_flush_closes_open_storm_and_shower():
+    we, clock, out = make()
+    we.on_ghost("update", 1, "StaticShape", {}, True)
+    clock.t += 60
+    precip(we, 10, 1500)
+    meteor(we, 20)
+    we.flush()
+    ends = [e for e in out if e["event"] == "end"]
+    assert {e["action"] for e in ends} == {"weather", "meteor_shower"}
+    assert we.storm is None and we.shower is None

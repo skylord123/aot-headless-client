@@ -7,9 +7,10 @@ decoded ghost stream, so it sees every storm and every meteor regardless of wher
 (weather is world-wide, and meteors and their Autunite were seen in full from 500 m away; with the
 dropped camera the whole world is in scope anyway).
 
-Code: `aotbot/worldevents.py` (the tracker), fed by `GameConnectionPhases.on_ghost_commit` /
-`EventManager.on_ghost_commit` with every ghost change **after** its whole ghost section decoded, so
-a NACKed (misaligned) packet never produces an event.
+Code: `aotbot/worldevents.py` (the tracker), fed with every ghost change by
+`GameConnectionPhases.on_ghost_commit` (only **after** its whole ghost section decoded, so a NACKed
+section never produces an event) and by `EventManager.on_ghost_commit` for the GhostAlwaysObjectEvent
+burst (op `always`, as soon as that event decodes).
 
 ## How the official server does it
 
@@ -28,7 +29,7 @@ Measured on the official server 2026-11-24/25 (long-run recording, two clients):
 
 | `event` | When | Fields |
 | ------- | ---- | ------ |
-| `start` | the first Precipitation of a storm appears | `type` (`rain`/`snow`/`unknown`), `drops`, `joined_mid_storm`, `time` |
+| `start` | the first Precipitation of a storm appears | `type` (`rain`/`snow`, or `unknown` for an unexpected datablock), `drops`, `joined_mid_storm`, `time` |
 | `step`  | the storm's object is replaced (or its drop count changes) | `type`, `drops`, `previous_drops`, `time` |
 | `end`   | the last object is gone with no replacement for 8 s | `type`, `datablock_id`, `start_drops` (`null` if joined mid-storm), `steps` (every drop count, in order), `started`, `ended`, `duration` (s), `joined_mid_storm`, `ended_while_disconnected`, `time` |
 
@@ -43,13 +44,13 @@ Measured on the official server 2026-11-24/25 (long-run recording, two clients):
 | `event` | When | Fields |
 | ------- | ---- | ------ |
 | `start` | the first meteor (Projectile, datablock 376) appears | `joined_mid_shower`, `time` |
-| `end`   | no new meteor for 20 s (or the connection dropped) | see below |
+| `end`   | no new meteor for 20 s (2 min if the connection dropped meanwhile) | see below |
 
 The `end` event always carries a compact summary:
 
 | Field | Meaning |
 | ----- | ------- |
-| `started`, `ended`, `duration` | first / last meteor (unix seconds), seconds between them |
+| `started`, `ended`, `duration` | first / last meteor seen (unix seconds), seconds between them |
 | `meteors`, `meteors_per_second` | meteors seen, and their rate |
 | `impacts` | meteors whose explosion was seen |
 | `autunite`, `autunite_percent` | Autunite that came from the meteors, and per 100 meteors. Only an Autunite lying within 1 m of a meteor's impact point counts (each impact can account for one); ores are told apart by name only, since every ore shares one item datablock |
@@ -57,7 +58,7 @@ The `end` event always carries a compact summary:
 | `spawn_area` | `{"x": [min, max], "y": [min, max], "z": [min, max], "meteors": n}`: where the meteors were created (each one worked back from its position, velocity and age) |
 | `velocity`, `speed` | mean velocity vector and mean speed (m/s) |
 | `joined_mid_shower` | the shower was already falling when the bot (re)connected |
-| `interrupted` | the connection dropped during the shower (the counts are then incomplete) |
+| `interrupted` | the connection dropped during the shower: meteors that fell meanwhile are missing, so the counts are incomplete |
 
 With `AOT_METEOR_DETAIL=true` it also has `detail`: `meteors` (each meteor's `time`, `spawn`,
 `velocity`, `impact`) and `autunite` (every Autunite seen during the shower: `time`, `position`,
@@ -76,13 +77,27 @@ entries per shower.
 `time` / `started` / `ended` are the bot's wall clock (unix seconds). For timing against server
 restarts, pair them with the `sync_clock` uptime the bot sends on every (re)connect.
 
+A meteor must have the meteor datablock **and** move like one (falling, 60..160 m/s) to count, so a
+renumbered datablock can't turn some other projectile into showers; the bot logs a warning instead.
+The ids are `AOT_RAIN_DATABLOCK` (287), `AOT_SNOW_DATABLOCK` (288) and `AOT_METEOR_DATABLOCK` (376).
+
 ## Reconnects
 
-Ghost ids start over on every connection. A storm still running after a reconnect continues (its
-next object in the first 15 s of the new connection's ghosts, same type, is the same storm); if it
-isn't there any more, the storm ends with `ended_while_disconnected: true` and `ended` = when the
-connection dropped. A meteor shower can't be resumed (meteors that fell meanwhile are lost), so a
-drop ends it at once with `interrupted: true`.
+Ghost ids start over on every connection. The Precipitation is scope-always, so a reconnected server
+re-sends it in the GhostAlwaysObjectEvent burst, before normal ghosting starts (however long the world
+takes to load). Anything from that burst, or from the first 10 s of normal ghosting, was already there
+(`joined_mid_storm` / `joined_mid_shower`).
+
+- **A storm** open when the connection dropped continues if the burst brings back a Precipitation of
+  the same kind, no heavier than before. If it isn't there 10 s after normal ghosting starts, the
+  storm ends with `ended_while_disconnected: true` and `ended` = when it was last seen (the drop).
+- **A meteor shower** stays open across a drop and continues if meteors keep falling after the
+  reconnect (one shower, not two); if none come within 2 min of the last one it ends. Either way its
+  end has `interrupted: true`.
+- On shutdown the bot sends the end of anything still open.
+
+Intervals (grace periods, gaps) use a monotonic clock, so a host clock change can't stall them; the
+event times are wall-clock.
 
 ## Tests
 
