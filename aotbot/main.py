@@ -393,7 +393,12 @@ async def _main(config: Config, interactive: bool = False) -> None:
                         log.info("connection closed")
                         break
                     client.tick_world_events()
-                    await asyncio.wait([asyncio.create_task(stop.wait())], timeout=1.0)
+                    # wait_for cancels the stop.wait() when it times out; asyncio.wait left one pending
+                    # task (and Event waiter) behind every second
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
             else:
                 log.error("connection failed")
 
