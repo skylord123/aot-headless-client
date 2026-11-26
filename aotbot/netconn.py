@@ -71,6 +71,54 @@ CONNECT_RETRY_COUNT = 4
 # us at/under 32/s and lets the full GhostAlways stream complete.
 KEEPALIVE_INTERVAL = 0.032
 
+# Dead-link detection. The plain silence limit (PING_TIMEOUT_MS x DEFAULT_PING_RETRY_COUNT,
+# 67.5 s) also has to ride out whole-server freezes, so on its own it takes over a minute to
+# notice that the server dropped *our* connection while it is otherwise fine (seen live
+# 2026-11-25: silent for 67.5 s, then a fresh connect was accepted at once). So after
+# DEAD_LINK_PROBE_AFTER seconds of silence we ask the server, from a throwaway socket, for a
+# ConnectChallenge. A server that answers is alive and has stopped talking to this connection:
+# reconnect now. One that doesn't is frozen or down: keep waiting (the link may recover).
+DEAD_LINK_PROBE_AFTER = 8.0
+DEAD_LINK_PROBE_EVERY = 3.0
+DEAD_LINK_PROBE_TIMEOUT = 2.0
+
+
+async def probe_server(server_addr: "Addr", timeout: float = DEAD_LINK_PROBE_TIMEOUT) -> bool:
+    """Does the server answer a new connection right now?
+
+    Sends one ConnectChallengeRequest from a fresh UDP socket and waits for the matching
+    ChallengeResponse. TGE answers challenges without allocating anything (the digest is
+    derived from the sender's address), and we never send the ConnectRequest, so this leaves
+    nothing behind on the server.
+    """
+    t = UdpTransport()
+    try:
+        await t.open(local_addr=("0.0.0.0", 0))
+        probe = NetConnection(t, server_addr)
+        t.sendto(probe._build_challenge_request(), server_addr)
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            try:
+                data, addr = await asyncio.wait_for(t.recv(), timeout=left)
+            except asyncio.TimeoutError:
+                return False
+            if (addr[0], addr[1]) != (server_addr[0], server_addr[1]) or not data:
+                continue
+            if data[0] == pc.CONNECT_CHALLENGE_RESPONSE and len(data) >= 5:
+                bs = BitStream(data)
+                bs.read_u8()
+                if bs.read_int(32) == probe.connect_sequence:
+                    return True
+    except (OSError, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return False
+    finally:
+        t.close()
+
 
 class ConnState(enum.Enum):
     """NetConnection lifecycle (mirrors TGE NetConnectionState)."""
@@ -94,10 +142,15 @@ class NetConnection:
         join_password: str = "",
         connect_args: Optional[list[str]] = None,
         keepalive_interval: float = KEEPALIVE_INTERVAL,
+        dead_link_probe_after: float = 0.0,
     ) -> None:
         self.transport = transport
         self.server_addr = server_addr
         self.join_password = join_password
+        # seconds of silence before probing the server (0 = never; only the silence limit)
+        self.dead_link_probe_after = dead_link_probe_after
+        self._probe_task: Optional[asyncio.Task] = None
+        self._last_probe = 0.0
         self.connect_args = connect_args or []
         self.keepalive_interval = keepalive_interval
 
@@ -322,6 +375,9 @@ class NetConnection:
         await self._shutdown(ConnState.DISCONNECTED)
 
     async def _shutdown(self, st: ConnState) -> None:
+        if self._probe_task is not None and self._probe_task is not asyncio.current_task():
+            self._probe_task.cancel()
+        self._probe_task = None
         if self._keepalive_task is not None:
             self._keepalive_task.cancel()
             try:
@@ -625,6 +681,26 @@ class NetConnection:
     # Keep-alive
     # ------------------------------------------------------------------ #
 
+    async def _dead_link_probe(self) -> None:
+        """Probe the server while our link is silent; reconnect if it answers (see probe_server)."""
+        try:
+            alive = await probe_server(self.server_addr)
+            idle = time.monotonic() - self._last_recv_time
+            if alive and self.state == ConnState.CONNECTED and idle >= self.dead_link_probe_after:
+                logger.warning("server silent on our connection for %.1fs but answers new ones; "
+                               "it dropped us -- reconnecting", idle)
+                self._probe_task = None
+                await self._shutdown(ConnState.TIMED_OUT)
+                return
+            if not alive:
+                logger.info("server silent for %.1fs and not answering new connections either; "
+                            "waiting (frozen or down)", idle)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("dead-link probe failed")
+        self._probe_task = None
+
     async def _keepalive_loop(self) -> None:
         try:
             while self.state == ConnState.CONNECTED:
@@ -636,6 +712,11 @@ class NetConnection:
                     logger.warning("server silent for %.1fs; timing out", idle)
                     await self._shutdown(ConnState.TIMED_OUT)
                     return
+                if (self.dead_link_probe_after > 0 and idle >= self.dead_link_probe_after
+                        and self._probe_task is None
+                        and time.monotonic() - self._last_probe >= DEAD_LINK_PROBE_EVERY):
+                    self._last_probe = time.monotonic()
+                    self._probe_task = asyncio.create_task(self._dead_link_probe(), name="netconn-probe")
                 # Always send a DATA packet: it carries the GameConnection move
                 # stream (>=1 idle Move with an advancing startMoveId) the AoT
                 # server needs to keep advancing the connection, plus our ack of

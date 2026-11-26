@@ -354,3 +354,90 @@ def test_body_hook_exception_counts_as_nack():
         await server.stop()
 
     asyncio.run(go())
+
+
+# --------------------------------------------------------------------------- #
+# Dead-link detection: server silent on our connection but answering new ones
+# --------------------------------------------------------------------------- #
+
+from aotbot.netconn import probe_server  # noqa: E402
+
+
+def test_probe_server_sees_a_live_server_and_not_a_dead_one():
+    async def go():
+        server = MockServer()
+        await server.start()
+        addr = server.addr
+        try:
+            assert await probe_server(addr, timeout=1.0) is True
+        finally:
+            await server.stop()
+        assert await probe_server(addr, timeout=0.3) is False      # nobody listening now
+
+    asyncio.run(go())
+
+
+def test_connection_the_server_dropped_is_closed_within_seconds():
+    # MockServer accepts and then never sends on the connection (it "dropped" us) but still
+    # answers fresh challenges: the probe must catch that long before the 67.5 s limit.
+    async def go():
+        server = MockServer()
+        await server.start()
+        t = UdpTransport()
+        await t.open(local_addr=("127.0.0.1", 0))
+        conn = NetConnection(t, server.addr, dead_link_probe_after=0.3)
+        try:
+            assert await conn.connect(timeout=5.0)
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            while conn.state == ConnState.CONNECTED and loop.time() - start < 5:
+                await asyncio.sleep(0.05)
+            assert conn.state == ConnState.TIMED_OUT
+            assert loop.time() - start < 3.0
+        finally:
+            await conn.disconnect("test done")
+            t.close()
+            await server.stop()
+
+    asyncio.run(go())
+
+
+def test_frozen_server_is_waited_for_not_dropped():
+    # The server stops answering everything (frozen / down): keep the connection (it may
+    # recover) until the normal silence limit; only a server that answers new connections
+    # while ignoring ours gets an early reconnect.
+    async def go():
+        server = MockServer()
+        await server.start()
+        t = UdpTransport()
+        await t.open(local_addr=("127.0.0.1", 0))
+        conn = NetConnection(t, server.addr, dead_link_probe_after=0.3)
+        try:
+            assert await conn.connect(timeout=5.0)
+            await server.stop()                       # frozen: nothing answers any more
+            await asyncio.sleep(2.5)
+            assert conn.state == ConnState.CONNECTED
+        finally:
+            await conn.disconnect("test done")
+            t.close()
+
+    asyncio.run(go())
+
+
+def test_probe_is_off_by_default():
+    async def go():
+        server = MockServer()
+        await server.start()
+        t = UdpTransport()
+        await t.open(local_addr=("127.0.0.1", 0))
+        conn = NetConnection(t, server.addr)          # dead_link_probe_after defaults to 0
+        try:
+            assert await conn.connect(timeout=5.0)
+            await asyncio.sleep(1.0)
+            assert conn.state == ConnState.CONNECTED
+        finally:
+            await conn.disconnect("test done")
+            t.close()
+            await server.stop()
+
+    asyncio.run(go())

@@ -387,6 +387,7 @@ class AotClient:
             server,
             join_password="",
             connect_args=[pc.CLIENT_VERSION, player_name],
+            dead_link_probe_after=self.config.aot_dead_link_probe_after,
         )
         # Install body hooks.
         self.conn.write_packet_body = self._write_body

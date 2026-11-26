@@ -155,6 +155,9 @@ class Config:
     aot_meteor_datablock: int = 376
     # Backfill (docs/backfill.md): keep recent event pushes and replay what a reconnecting
     # WebSocket / Node-RED client missed. Limits bound the memory it uses.
+    # Seconds of silence from the AoT server before probing whether it dropped our connection
+    # (a fresh challenge is answered -> reconnect at once). 0 = off: only the 67.5 s limit.
+    aot_dead_link_probe_after: float = 8.0
     aot_backfill: bool = True
     aot_backfill_actions: str = ",".join(DEFAULT_BACKFILL_ACTIONS)
     aot_backfill_max_messages: int = 20000
@@ -256,6 +259,7 @@ class Config:
             if raw is None or str(raw).strip() == "":
                 return default
             return _to_float(str(raw), var=var)
+        dead_link_probe_after = _float_env("AOT_DEAD_LINK_PROBE_AFTER", 8.0)
         backfill = _str2bool(env.get("AOT_BACKFILL", "true"), var="AOT_BACKFILL")
         backfill_actions = str(env.get("AOT_BACKFILL_ACTIONS", "") or "").strip() or ",".join(DEFAULT_BACKFILL_ACTIONS)
         backfill_max_messages = _int_env("AOT_BACKFILL_MAX_MESSAGES", 20000)
@@ -321,6 +325,7 @@ class Config:
             aot_rain_datablock=rain_db,
             aot_snow_datablock=snow_db,
             aot_meteor_datablock=meteor_db,
+            aot_dead_link_probe_after=dead_link_probe_after,
             aot_backfill=backfill,
             aot_backfill_actions=backfill_actions,
             aot_backfill_max_messages=backfill_max_messages,
